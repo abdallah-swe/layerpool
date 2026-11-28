@@ -23,6 +23,7 @@ DEFAULT_SPEED = {"cuda": 1.0, "mlx": 0.6, "mps": 1.5, "cpu": 8.0}
 OPLOG_LIMIT_GB = float(os.environ.get("LAYERPOOL_REPLAY_GB", "4"))
 CKPT_ROOT = os.path.join(os.path.expanduser("~"), ".cache", "layerpool", "checkpoints")
 SHARED_MEMORY = {"cpu": 0.5, "mlx": 0.6, "mps": 0.6}
+SPARE_MARGIN_GB = 2.0
 
 
 OPTIMIZER_FILE = "layerpool_optimizer.safetensors"
@@ -317,7 +318,7 @@ class Pool:
             return v if 0 < v < 1e6 else None
         text = lambda v, n=80: "".join(c for c in str(v)[:n] if c.isprintable()) if v is not None else ""
         devices = [{"kind": text(d.get("kind"), 16), "name": text(d.get("name")), "gb": number(d.get("gb")) or 0.0, "amd": bool(d.get("amd")),
-                    "q4": bool(d.get("q4", not d.get("amd")))}
+                    "q4": bool(d.get("q4", not d.get("amd"))), **({"spare_gb": number(d["spare_gb"])} if number(d.get("spare_gb")) else {})}
                    for d in (info.get("devices") or [])[:16] if isinstance(d, dict)] or [{"kind": "cpu", "name": "unknown", "gb": 0.0}]
         addrs = [a for a in (info.get("addrs") or [])[:4] if isinstance(a, str) and a.startswith(("http://", "https://")) and len(a) < 200]
         libraries = {text(k, 24): text(v, 40) for k, v in list((info.get("libraries") or {}).items())[:12]} if isinstance(info.get("libraries"), dict) else {}
@@ -711,6 +712,9 @@ class Pool:
                 cap = min(cap, cap_gb)
             if kind in SHARED_MEMORY:
                 cap = min(cap, cap_gb or info["devices"][0]["gb"] * SHARED_MEMORY[kind])
+                spare = info["devices"][0].get("spare_gb")
+                if not cap_gb and spare:
+                    cap = min(cap, max(1.0, spare - SPARE_MARGIN_GB))
             guess = self._guess(w)
             speed = self.measured.get(w) or guess * self._calibration(alive)
             engine = self._engine(info)
@@ -718,7 +722,8 @@ class Pool:
             fixed = sizes.get("overhead_gb", 0.5)
             driver = job.get("driver") or {}
             if info.get("identity") and info["identity"] in driver.get("identities", []):
-                fixed += driver.get("gb", 0.0)
+                positions = job.get("seq", 512) * (job.get("piece_rows") or job.get("micro_batch_size") or 1) * job.get("flight", job.get("micro", 8))
+                fixed += driver.get("gb", 0.0) + driver.get("per_position", 0.0) * positions / 1e9
             per_layer = sizes.get("layer_gb", 0.0) * (2.0 if engine == "cpu" and job.get("mode", "lora") != "full" else 1.0)
             spill = {}
             if engine == "cuda" and settings.get("ram_cap") and job.get("kind") != "q4":
@@ -972,12 +977,35 @@ class Pool:
             if stages else None
         self.server.inbox.drop(lambda k: False)
         text = ", ".join(f"{self.workers[p['w']]['name']} {p['range']}" for p in self.plan) if self.plan else "no split fits the devices"
-        idle = [self.workers[w]["name"] for w in (self._usable(alive) if self.job else []) if self.plan and w not in {p["w"] for p in self.plan}]
+        idle = [w for w in (self._usable(alive) if self.job else []) if self.plan and w not in {p["w"] for p in self.plan}]
         if idle:
-            text += f"; {', '.join(idle)} sit{'s' if len(idle) == 1 else ''} this run out because the others are faster without {'it' if len(idle) == 1 else 'them'}"
+            text += "; " + self._idle_reasons(idle)
         self.event(f"plan {self.epoch} ({why}): {text}")
         self.emit("plan", {"epoch": self.epoch, "plan": self.plan})
         self.cond.notify_all()
+
+    def _idle_reasons(self, idle: list[str]) -> str:
+        """Why devices sit a run out: no room for even one layer next to what a device needs for the batch (on a long sequence,
+        the working memory of a block's backward pass, and the training code on the same machine), or the others being faster
+        without them."""
+        nodes = {n.name: n for n in self._nodes(idle)}
+        need = self._job().get("layer_gb", 0.0)
+        full, slow = [], []
+        for w in idle:
+            node = nodes.get(w)
+            if node is not None and node.cap_gb - node.fixed_gb < need:
+                full.append(f"{self.workers[w]['name']} (needs {node.fixed_gb:.1f} GB besides its layers at this length and may use "
+                            f"{node.cap_gb:.1f} GB)")
+            else:
+                slow.append(self.workers[w]["name"])
+        parts = []
+        if full:
+            parts.append(f"{', '.join(full)} {'has' if len(full) == 1 else 'have'} no room for a layer and sit{'s' if len(full) == 1 else ''} "
+                         "this run out")
+        if slow:
+            parts.append(f"{', '.join(slow)} sit{'s' if len(slow) == 1 else ''} this run out because the others are faster without "
+                         f"{'it' if len(slow) == 1 else 'them'}")
+        return "; ".join(parts)
 
     def _monitor(self):
         while not self.closed:
@@ -1403,28 +1431,31 @@ class Pool:
             have_rows, have_seq = job.get("piece_rows") or job.get("micro_batch_size") or 1, job.get("seq", 512)
             if pieces and int(pieces) != job.get("pieces"):
                 job["pieces"] = max(1, int(pieces))
-            if rows <= have_rows and seq <= have_seq:
+            flight = min(job["micro"], job.get("pieces") or job["micro"])
+            if rows <= have_rows and seq <= have_seq and flight <= job.get("flight", job["micro"]):
                 return {}
             rows, seq = max(int(rows), have_rows), max(int(seq), have_seq)
+            flight = max(flight, job.get("flight", 1))
             run_id = self.run_id
         sizes = dict(job.get("sizes") or {})
         try:
             configs = self.__dict__.setdefault("_configs", {})
             config = configs.get(job["repo"]) or configs.setdefault(job["repo"], hf_config(job["repo"]))
-            sizes["torch"] = estimate(job["repo"], job["layout"], job["rank"], seq, rows, job["micro"], job["mode"], config)
+            sizes["torch"] = estimate(job["repo"], job["layout"], job["rank"], seq, rows, flight, job["mode"], config)
         except Exception as e:
             self.event(f"could not work out the memory of {rows}-row pieces of {seq} tokens: {e!r}")
             return {}
-        if "mlx" in sizes and job.get("mlx_repo"):
+        if "mlx" in sizes:
             try:
-                sizes["mlx"] = estimate(job["mlx_repo"], job["layout"], job["rank"], seq, rows, job["micro"], job["mode"], config, stack="model.layers")
+                sizes["mlx"] = estimate(job.get("mlx_repo") or job["repo"], job["layout"], job["rank"], seq, rows, flight, job["mode"], config,
+                                        stack="model.layers" if job.get("mlx_repo") else None, engine="mlx")
             except Exception:
                 pass
         with self.cond:
             if self.job is not job or self.run_id != run_id:
                 return {}
             job.update(sizes["torch"])
-            job["sizes"], job["seq"], job["piece_rows"] = sizes, seq, rows
+            job["sizes"], job["seq"], job["piece_rows"], job["flight"] = sizes, seq, rows, flight
             alive = [w for w, v in self.workers.items() if v["alive"] and v["settings"].get("enabled", True)]
             stages = self._best_stages(alive) if alive else None
             now = [(s.name, s.first, s.last) for s in stages] if stages else None

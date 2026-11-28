@@ -6,9 +6,11 @@ from concurrent.futures import ThreadPoolExecutor
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-from mlx.utils import tree_flatten, tree_unflatten
+from mlx.utils import tree_flatten, tree_map, tree_unflatten
 
 from .. import fetch
+from ..codec import decode, encode
+from .. import blocks as torch_blocks
 from ..blocks import BETAS, EPS, SCALE_GROWTH_STEPS, lora_init, targeted
 from .common import random_weights
 
@@ -23,7 +25,7 @@ class LoRA(nn.Module):
     def __call__(self, x):
         if not self.enabled:
             return self.base(x)
-        return self.base(x) + (self.scale * ((x.astype(mx.float32) @ self.A.T) @ self.B.T)).astype(x.dtype)
+        return self.base(x) + (self.scale * ((x @ self.A.astype(x.dtype).T).astype(mx.float32) @ self.B.T)).astype(x.dtype)
 
 
 class Body(nn.Module):
@@ -201,6 +203,160 @@ def _get(module, path: str):
     return module
 
 
+ATTENTION_NAMES = ("self_attn", "attention", "attn")
+
+
+def _whole_vjp(layer, h, mask, cot):
+    def objective(params, inp):
+        layer.update(params)
+        return (layer(inp, mask, None) * cot).astype(mx.float32).sum()
+    return mx.grad(objective, argnums=(0, 1))(layer.trainable_parameters(), h)
+
+
+def _attention_of(layer):
+    for name in ATTENTION_NAMES:
+        module = getattr(layer, name, None)
+        if isinstance(module, nn.Module):
+            return name, module
+    return None, None
+
+
+def _with_attention(module, call):
+    """Runs the attention module's class swapped for one whose __call__ is `call(base_call, self, *args)`, so its parameters
+    keep their names."""
+    base = type(module)
+    module.__class__ = type(base.__name__, (base,), {"__call__": lambda self, *a, **k: call(lambda: base.__call__(self, *a, **k))})
+    return base
+
+
+def _two_phase_vjp(layer, h, mask, cot):
+    """A block's backward pass in two parts evaluated one after the other, so its memory is the larger part's instead of both:
+    everything after the attention works on each position alone (norms, the feed-forward part, the residual sums), so its
+    gradient is taken TILE_TOKENS positions at a time with the attention output held fixed; then the attention's own gradient,
+    over the whole sequence, with the gradient that came back for its output. The same gradients as the block taken whole
+    (StageCore checks it once per kind of block)."""
+    name, attention = _attention_of(layer)
+    params = layer.trainable_parameters()
+    held = {}
+
+    def capture(run):
+        held["out"] = run()
+        return held["out"]
+    base = _with_attention(attention, capture)
+    try:
+        layer.update(params)
+        layer(h, mask, None)
+        attn_out = held["out"]
+        mx.eval(attn_out)
+    finally:
+        attention.__class__ = base
+    step = max(1, torch_blocks.TILE_TOKENS // h.shape[0])
+    total, grads_in, grads_attn = None, [], []
+    for i in range(0, h.shape[1], step):
+        piece = slice(i, i + step)
+        fixed = {"out": attn_out[:, piece]}
+
+        def rest(p, x, r):
+            layer.update(p)
+            fixed["out"] = r
+            swapped = _with_attention(attention, lambda run: fixed["out"])
+            try:
+                return (layer(x, None, None) * cot[:, piece]).astype(mx.float32).sum()
+            finally:
+                attention.__class__ = swapped
+        g_params, g_x, g_r = mx.grad(rest, argnums=(0, 1, 2))(params, h[:, piece], attn_out[:, piece])
+        total = g_params if total is None else tree_map(lambda a, b: a + b, total, g_params)
+        mx.eval(total, g_x, g_r)
+        grads_in.append(g_x)
+        grads_attn.append(g_r)
+    g_attn_out = mx.concatenate(grads_attn, axis=1)
+
+    def attention_part(p, x):
+        layer.update(p)
+        got = {}
+
+        def keep(run):
+            got["out"] = run()
+            return got["out"]
+        swapped = _with_attention(attention, keep)
+        try:
+            layer(x, mask, None)
+        finally:
+            attention.__class__ = swapped
+        return (got["out"] * g_attn_out).astype(mx.float32).sum()
+    g_params, g_x = mx.grad(attention_part, argnums=(0, 1))(params, h)
+    total = tree_map(lambda a, b: a + b, total, g_params)
+    grad_in = mx.concatenate(grads_in, axis=1) + g_x
+    mx.eval(total, grad_in)
+    layer.update(params)
+    return total, grad_in
+
+
+_TWO_PHASE_OK = {}
+
+
+def _layer_vjp(layer, h, mask, cot):
+    """The gradients of a block's parameters and input: in two parts on long sequences when that gives the same result for
+    this kind of block (checked once on a short random input), whole otherwise."""
+    kind = type(layer).__name__
+    if h.shape[0] * h.shape[1] <= torch_blocks.TILE_TOKENS or _attention_of(layer)[1] is None:
+        return _whole_vjp(layer, h, mask, cot)
+    if kind not in _TWO_PHASE_OK:
+        _TWO_PHASE_OK[kind] = _two_phase_matches(layer, h.shape[-1], h.dtype)
+    if not _TWO_PHASE_OK[kind]:
+        return _whole_vjp(layer, h, mask, cot)
+    return _two_phase_vjp(layer, h, mask, cot)
+
+
+def _two_phase_matches(layer, hidden: int, dtype) -> bool:
+    old = torch_blocks.TILE_TOKENS
+    try:
+        torch_blocks.TILE_TOKENS = 16
+        x = mx.random.normal((1, 64, hidden), key=mx.random.key(0)).astype(mx.float32)
+        cot = mx.random.normal((1, 64, hidden), key=mx.random.key(1)).astype(mx.float32)
+        params = layer.trainable_parameters()
+        saved = tree_map(lambda v: v, params)
+        layer.update(tree_map(lambda v: v.astype(mx.float32) if mx.issubdtype(v.dtype, mx.floating) else v, params))
+        whole = _whole_vjp(layer, x, "causal", cot)
+        split = _two_phase_vjp(layer, x, "causal", cot)
+        layer.update(saved)
+        mx.eval(whole, split)
+        a = [whole[1]] + [v for _, v in tree_flatten(whole[0])]
+        b = [split[1]] + [v for _, v in tree_flatten(split[0])]
+        return len(a) == len(b) and all(mx.allclose(u, v, rtol=1e-3, atol=1e-4).item() for u, v in zip(a, b))
+    except Exception:
+        return False
+    finally:
+        torch_blocks.TILE_TOKENS = old
+
+
+def _tile_token_wise(layers):
+    """As blocks.tile_token_wise for MLX blocks: the feed-forward part runs on pieces of TILE_TOKENS positions, each one
+    checkpointed, so a long sequence's backward pass holds one piece's intermediate activations. The class of each feed-forward
+    module is swapped for a subclass, so its parameters keep their names."""
+    for layer in layers:
+        for name in torch_blocks.TOKEN_WISE:
+            module = getattr(layer, name, None)
+            if not isinstance(module, nn.Module) or getattr(type(module), "_layerpool_tiled", False):
+                continue
+            base = type(module)
+            if any(word in base.__name__.lower() for word in ("moe", "sparse", "expert")):
+                continue
+
+            def call(self, x, base=base):
+                if x.ndim != 3 or x.shape[0] * x.shape[1] <= torch_blocks.TILE_TOKENS:
+                    return base.__call__(self, x)
+                step = max(1, torch_blocks.TILE_TOKENS // x.shape[0])
+
+                def piece(params, part):
+                    self.update(params)
+                    return base.__call__(self, part)
+                run = mx.checkpoint(piece)
+                params = self.trainable_parameters()
+                return mx.concatenate([run(params, x[:, i:i + step]) for i in range(0, x.shape[1], step)], axis=1)
+            module.__class__ = type(base.__name__, (base,), {"__call__": call, "_layerpool_tiled": True})
+
+
 class StageCore:
     """Consecutive blocks on one Apple GPU (or CPU) with MLX: forward, backward, its own AdamW, and its state for checkpoints,
     the same as the torch BlockCore."""
@@ -255,6 +411,7 @@ class StageCore:
         if mode != "full" and not self.loras:
             raise ValueError(f"target_modules {self.targets} names none of the linear layers of the MLX blocks")
         self.names = dict(names)
+        _tile_token_wise(self.layers)
         self.dtype = self._dtype()
         if self.dtype == mx.float32:
             self.loss_scale = self.max_loss_scale = 1.0
@@ -283,6 +440,30 @@ class StageCore:
     @_pinned
     def tensor(self, array: np.ndarray):
         return mx.array(array.astype(np.int32) if np.issubdtype(array.dtype, np.integer) else array)
+
+    @_pinned
+    def decoded(self, parts: dict):
+        """Hidden states or gradients that came over the network, as an MLX array in this stage's precision, without a float32
+        copy in this process."""
+        if "h" in parts:
+            out = (mx.array(parts["h"]).astype(mx.float32) * mx.array(parts["s"])).astype(self.dtype)
+        else:
+            out = mx.array(decode(parts)).astype(self.dtype)
+        mx.eval(out)
+        return out
+
+    @_pinned
+    def encoded(self, value, mode: str) -> dict:
+        """encode() of an MLX array, computed on the GPU so this process holds only the 16-bit result."""
+        if mode != "fp16" or value.size == 0:
+            return encode(np.array(value.astype(mx.float32)), mode)
+        if not mx.isfinite(value).all().item():
+            return {"x": np.array(value.astype(mx.float32))}
+        x = value.astype(mx.float32)
+        scale = mx.abs(x).max(axis=-1, keepdims=True) + 1e-30
+        h = (x / scale).astype(mx.float16)
+        mx.eval(h, scale)
+        return {"h": np.array(h), "s": np.array(scale)}
 
     @_pinned
     def numpy(self, value) -> np.ndarray:
@@ -364,10 +545,7 @@ class StageCore:
                 for j in reversed(range(len(self.layers))):
                     layer, (h, mask) = self.layers[j], kept[j]
 
-                    def objective(params, inp, layer=layer, mask=mask, cot=grad_cot):
-                        layer.update(params)
-                        return (layer(inp, mask, None) * cot).astype(mx.float32).sum()
-                    got, grad_cot = mx.grad(objective, argnums=(0, 1))(layer.trainable_parameters(), h)
+                    got, grad_cot = _layer_vjp(layer, h, mask, grad_cot)
                     for k, v in tree_flatten(got):
                         grads[f"layers.{j}.{k}"] = v
                     mx.eval(grad_cot, list(grads.values()))

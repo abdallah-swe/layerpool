@@ -44,6 +44,9 @@ def native_bf16() -> bool:
     return all(torch.cuda.get_device_capability(i)[0] >= 8 for i in range(torch.cuda.device_count()))
 
 
+MLX_CACHE_GB = 0.5
+
+
 def train_dtype(device: str):
     """The 16-bit type a device trains LoRA in: bfloat16 where it is native, float16 where float16 is fast (with loss scaling),
     and float32 on GPUs where neither is (GTX 10xx and older) and on CPUs."""
@@ -211,6 +214,13 @@ def total_ram_gb() -> float:
     return round(total / 1e9, 1)
 
 
+def spare_ram_gb() -> float:
+    """The memory the other programs on this machine leave free when the device joins: on a machine whose GPU shares the
+    memory (a Mac) or that trains on its CPU, the device's default cap stays within it, so it does not push them into swap."""
+    import psutil
+    return round(psutil.virtual_memory().available / 1e9, 1)
+
+
 def cpu_name() -> str:
     try:
         if platform.system() == "Darwin":
@@ -279,10 +289,10 @@ def describe_devices(backend: str, cpu: bool = False) -> list[dict]:
                         **({"q4": amd_4bit_works(i)} if amd else {})})
         return out
     if backend == "mlx" and not cpu:
-        return [{"kind": "mlx", "name": cpu_name() or platform.machine(), "gb": ram}]
+        return [{"kind": "mlx", "name": cpu_name() or platform.machine(), "gb": ram, "spare_gb": spare_ram_gb()}]
     if backend == "torch" and not cpu and _has_mps():
-        return [{"kind": "mps", "name": cpu_name() or platform.machine(), "gb": ram}]
-    return [{"kind": "cpu", "name": cpu_name(), "gb": ram}]
+        return [{"kind": "mps", "name": cpu_name() or platform.machine(), "gb": ram, "spare_gb": spare_ram_gb()}]
+    return [{"kind": "cpu", "name": cpu_name(), "gb": ram, "spare_gb": spare_ram_gb()}]
 
 
 def model_key(job: dict, first: int, last: int) -> tuple:
@@ -437,7 +447,9 @@ class Worker:
 
     def _limit_memory(self):
         """The memory cap, on whatever this device trains with right now: MLX, or PyTorch on CUDA or on the Mac GPU. Without a
-        cap, a limit set earlier in this process (such limits are process-wide) is lifted."""
+        cap, a limit set earlier in this process (such limits are process-wide) is lifted. MLX also keeps freed buffers for reuse,
+        by default up to the whole limit again, and on a Mac that memory is taken from everything else: its cache is kept to
+        MLX_CACHE_GB, which costs a few percent of speed on long sequences."""
         if not self.cap_gb and not (self.settings.get("gpu_caps") and _has_cuda() and not self.cpu):
             try:
                 if getattr(self, "engine", None) == "mlx":
@@ -445,6 +457,7 @@ class Worker:
                     info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
                     if info.get("max_recommended_working_set_size"):
                         mx.set_memory_limit(int(1.5 * info["max_recommended_working_set_size"]))
+                    mx.set_cache_limit(int(MLX_CACHE_GB * 1e9))
                 elif getattr(self, "engine", None) == "torch" and _has_cuda() and not self.cpu:
                     self._limit_cuda()
                 elif getattr(self, "engine", None) == "torch" and not self.cpu and _has_mps():
@@ -457,6 +470,7 @@ class Worker:
             if getattr(self, "engine", None) == "mlx":
                 import mlx.core as mx
                 mx.set_memory_limit(int(self.cap_gb * 1e9))
+                mx.set_cache_limit(int(min(MLX_CACHE_GB, self.cap_gb / 10) * 1e9))
             elif _has_cuda() and not self.cpu:
                 self._limit_cuda()
             elif not self.cpu and getattr(self, "engine", None) == "torch":
@@ -1030,7 +1044,7 @@ class Worker:
             return unpack_args(meta, arrays, core.device, core.dtype, range(core.first, core.first + len(core.layers)))
 
         def grads_message(g, sides, carried=None, core=None):
-            parts = with_prefix(encode(g, job["codec"], 0), "g_")
+            parts = with_prefix(core.encoded(g, job["codec"]), "g_")
             for k, v in sides.items():
                 parts.update(with_prefix(encode(v, "fp32"), f"s{k}_"))
             parts.update(carried_parts(carried or {}, "q", core))
@@ -1067,7 +1081,7 @@ class Worker:
                     m = index
                     meta, arrays = recv("d" if first_stage else "f", m)
                     args_of[m] = ((meta or {}).get("args"), split_prefix(arrays, "a_"))
-                    x = core.tensor(decode(split_prefix(arrays, "h_")))
+                    x = core.decoded(split_prefix(arrays, "h_"))
                     carry = carried_from(arrays, "c", core)
                 else:
                     m, x, carry = get(fq[ci])
@@ -1084,10 +1098,10 @@ class Worker:
                     fq[ci + 1].put((m, out, onward))
                 elif last_stage:
                     if op.get("outputs", True):
-                        self.coord.send(("o", epoch, seq, m), pack(None, **with_prefix(encode(core.numpy(out), out_codec), "h_")), cancel=stop.is_set)
+                        self.coord.send(("o", epoch, seq, m), pack(None, **with_prefix(core.encoded(out, out_codec), "h_")), cancel=stop.is_set)
                 else:
                     meta, arrays = args_of[m]
-                    push("next", ("f", epoch, seq, m), pack({"args": meta}, **with_prefix(encode(core.numpy(out), job["codec"]), "h_"),
+                    push("next", ("f", epoch, seq, m), pack({"args": meta}, **with_prefix(core.encoded(out, job["codec"]), "h_"),
                                                             **with_prefix(arrays, "a_"), **carried_parts(onward, "c", core)))
             if not backward:
                 return
@@ -1095,7 +1109,7 @@ class Worker:
             while pending:
                 if tail:
                     m, arrays = recv_any("cg" if last_stage else "b", pending)
-                    g = core.tensor(decode(split_prefix(arrays, "g_")))
+                    g = core.decoded(split_prefix(arrays, "g_"))
                     sides = {int(k[1:].split("_", 1)[0]): None for k in arrays if k.startswith("s")}
                     upstream = {k: decode(split_prefix(arrays, f"s{k}_")) for k in sides}
                     carry_grads = carried_from(arrays, "q", core)
@@ -1112,9 +1126,9 @@ class Worker:
                 add_sides(total, sides, core)
                 if head:
                     if not first_stage:
-                        push("prev", ("b", epoch, seq, m), grads_message(core.numpy(g_in), total, back, core))
+                        push("prev", ("b", epoch, seq, m), grads_message(g_in, total, back, core))
                     elif grads_back:
-                        self.coord.send(("g0", epoch, seq, m), grads_message(core.numpy(g_in), total), cancel=stop.is_set)
+                        self.coord.send(("g0", epoch, seq, m), grads_message(g_in, total, core=core), cancel=stop.is_set)
                 else:
                     bq[ci].put((m, g_in, total, back))
 

@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import time
+from collections import OrderedDict
 
 import numpy as np
 
@@ -561,10 +562,71 @@ def _lean_loss(model):
         return
     if current is LOSS_MAPPING.get("ForCausalLM"):
         from .losses import lean_causal_loss
+        state = {"active": None}
         try:
-            model.loss_function = lean_causal_loss(current)
+            model.loss_function = lean_causal_loss(current, state)
         except AttributeError:
-            pass
+            return
+        _piece_head(model, state)
+
+
+_KNOWN_AFTER_HEAD = {
+    "logits = logits / self.config.final_logit_softcapping": "softcap",
+    "logits = torch.tanh(logits)": "softcap",
+    "logits = logits * self.config.final_logit_softcapping": "softcap",
+    "logits = logits * self.logit_scale": "scale",
+    "logits = logits / self.config.logits_scaling": "scale",
+}
+
+
+def _piece_head(model, state: dict):
+    """Training with labels, the output layer runs inside the loss on a few hundred positions at a time instead of making
+    every position's logits at once: a long sequence times a big vocabulary is gigabytes, and twice that with their gradient.
+    The output layer hands the hidden states back while the model's forward runs, and the loss applies it piece by piece.
+    Only for models whose forward gives the output layer's result to its loss directly or scaled (a scale on the hidden states
+    gives the same logits through a layer without bias); a softcap is not linear, so a model that sets one keeps whole logits."""
+    import inspect
+    import re
+    import torch
+    from .losses import Head
+    try:
+        layer = model.get_output_embeddings()
+        source = inspect.getsource(type(model).forward)
+    except Exception:
+        return
+    if layer is None or getattr(layer, "weight", None) is None or getattr(model, "lm_head", None) is not layer or "self.loss_function(" not in source:
+        return
+    lines = [line.split("#")[0].strip() for line in source.splitlines() if re.match(r"\s*logits (=|\*=|/=) ", line)]
+    if not lines or not lines[0].startswith("logits = self.lm_head("):
+        return
+    kinds = {_KNOWN_AFTER_HEAD.get(line) for line in lines[1:]}
+    if None in kinds or ("scale" in kinds and getattr(layer, "bias", None) is not None):
+        return
+    run = layer.forward
+    head = Head(run, layer.weight.shape[0])
+
+    def usable() -> bool:
+        return model.get_output_embeddings() is layer and not ("softcap" in kinds and getattr(model.config, "final_logit_softcapping", None) is not None)
+
+    def head_forward(x, *args, **kwargs):
+        return x if state["active"] is not None else run(x, *args, **kwargs)
+    layer.forward = head_forward
+
+    def before(module, args, kwargs):
+        if kwargs.get("labels") is not None and torch.is_grad_enabled() and usable():
+            state["active"], state["hooked"] = head, True
+
+    def after(module, args, kwargs, out):
+        if not state.pop("hooked", False):
+            return
+        state["active"] = None
+        if getattr(out, "logits", None) is not None:
+            if "logits" in out:
+                OrderedDict.__delitem__(out, "logits")
+            object.__setattr__(out, "logits", None)
+    model.register_forward_pre_hook(before, with_kwargs=True)
+    model.register_forward_hook(after, with_kwargs=True, always_call=True)
+    model.__dict__["_layerpool_head"] = {"state": state, "head": head, "usable": usable}
 
 
 def _generate_without_cache(model):
@@ -635,6 +697,43 @@ def _dtype_name(t) -> str:
     return str(t.dtype).replace("torch.", "")
 
 
+def _causal_allowed(keys, q: int, unmask: bool, first: int = 0, last: int | None = None):
+    """Where positions first..last-1 may look in a causal mask over a padded batch, (rows, 1, those positions, keys): earlier
+    or same positions whose key is real; with unmask, rows that may look nowhere look everywhere (what transformers does for
+    padding rows)."""
+    import torch
+    k = keys.shape[-1]
+    last = q if last is None else last
+    pos = torch.arange(first, last, device=keys.device)[:, None] + (k - q)
+    allowed = (torch.arange(k, device=keys.device)[None, :] <= pos)[None, None] & keys[:, None, None, :]
+    if unmask:
+        allowed = allowed | ~allowed.any(-1, keepdim=True)
+    return allowed
+
+
+def _causal_padding(x, rows_at_once: int = 1024):
+    """A square block mask that is plain causal attention over a padded batch, as (which keys are real, unmask, additive), so
+    only one bit per position travels instead of one per pair of positions; None for any other mask (checked row by row)."""
+    import torch
+    if x.dim() != 4 or x.shape[1] != 1 or x.shape[-1] != x.shape[-2] or x.shape[-1] < 256:
+        return None
+    if x.dtype == torch.bool:
+        allowed, additive = x, False
+    elif x.is_floating_point():
+        if not bool(((x == 0) | (x <= torch.finfo(x.dtype).min / 2)).all()):
+            return None
+        allowed, additive = x == 0, True
+    else:
+        return None
+    q = allowed.shape[-2]
+    for keys in (allowed[:, 0].diagonal(dim1=-2, dim2=-1), allowed[:, 0, -1, :]):
+        for unmask in (False, True):
+            if all(torch.equal(_causal_allowed(keys, q, unmask, i, min(q, i + rows_at_once)), allowed[..., i:i + rows_at_once, :])
+                   for i in range(0, q, rows_at_once)):
+                return keys, unmask, additive
+    return None
+
+
 def pack_args(per_block: dict, grads: bool = True, carried: dict | None = None) -> tuple[dict, dict]:
     """The arguments the model passed to each block, as JSON plus arrays. Tensors shared by several blocks are stored once.
     Masks are sent as bits. Tensors that need gradients (encoder states, image features) are marked so devices return their
@@ -654,7 +753,12 @@ def pack_args(per_block: dict, grads: bool = True, carried: dict | None = None) 
         if info["grad"]:
             sides.append(t)
             info["side"] = len(sides) - 1
-        if x.dtype == torch.bool:
+        compact = _causal_padding(x) if not info["grad"] else None
+        if compact is not None:
+            keys, unmask, additive = compact
+            arrays[name] = np.packbits(keys.cpu().numpy().reshape(-1))
+            info.update({"causal_keys": True, "unmask": unmask, "additive": additive})
+        elif x.dtype == torch.bool:
             arrays[name] = np.packbits(x.cpu().numpy().reshape(-1))
             info["bits"] = True
         elif x.is_floating_point() and x.numel() > 1024 and not info["grad"] and bool(((x == 0) | (x <= torch.finfo(x.dtype).min / 2)).all()):
@@ -706,7 +810,16 @@ def unpack_args(meta: dict, arrays: dict, device, dtype, wanted=None) -> tuple[d
         raw = arrays[f"t{k}"]
         shape = tuple(info["shape"])
         target = getattr(torch, info["dtype"])
-        if info.get("bits"):
+        if info.get("causal_keys"):
+            rows, q = shape[0], shape[-2]
+            keys = torch.from_numpy(np.unpackbits(raw)[: rows * shape[-1]].astype(bool).reshape(rows, shape[-1]))
+            allowed = _causal_allowed(keys.to(device), q, info.get("unmask", False))
+            if info.get("additive"):
+                out_dtype = dtype if target.is_floating_point else target
+                t = torch.zeros(allowed.shape, dtype=out_dtype, device=device).masked_fill(~allowed, torch.finfo(out_dtype).min)
+            else:
+                t = allowed
+        elif info.get("bits"):
             flat = np.unpackbits(raw)[: int(np.prod(shape))].astype(bool).reshape(shape)
             if info.get("additive"):
                 out_dtype = dtype if target.is_floating_point else target
@@ -801,12 +914,13 @@ def first_tensor(out):
 
 def _attach_lora(base, A, B, scale: float, core):
     """LoRA on a linear layer without replacing it: a forward hook adds scale * B(A x) to its output, so the layer keeps its
-    class and attributes for the model code around it."""
+    class and attributes for the model code around it. A x is computed in the input's precision, so the backward pass keeps
+    the input the layer already holds instead of a float32 copy of it (twice its size, per adapted layer)."""
     def hook(module, inputs, output):
         if not core.adapter or not hasattr(output, "dtype"):
             return output
         x = inputs[0]
-        return output + (scale * ((x.float() @ A.T) @ B.T)).to(output.dtype)
+        return output + (scale * ((x @ A.to(x.dtype).T).float() @ B.T)).to(output.dtype)
     handle = base.register_forward_hook(hook)
     handles = base.__dict__.setdefault("_layerpool_lora", [])
     handles.append(handle)
@@ -821,12 +935,43 @@ def unwrap_lora(blocks):
     return blocks
 
 
+TILE_TOKENS = 4096
+TOKEN_WISE = ("mlp", "feed_forward", "ffn")
+
+
+def tile_token_wise(blocks):
+    """The feed-forward part of a block works on every position alone, and its intermediate activations are most of the memory
+    a block's backward pass needs: on a long sequence it runs in training on pieces of TILE_TOKENS positions, each recomputed
+    in the backward pass, so that memory is one piece's instead of the whole sequence's. The results and gradients are the
+    same. Mixture-of-experts layers are left whole (their routing can look at the whole batch)."""
+    import torch
+    from torch.utils.checkpoint import checkpoint
+    for block in blocks:
+        for name in TOKEN_WISE:
+            module = getattr(block, name, None)
+            if not isinstance(module, torch.nn.Module) or module.__dict__.get("_layerpool_tiled"):
+                continue
+            kind = type(module).__name__.lower()
+            if any(word in kind for word in ("moe", "sparse", "expert")):
+                continue
+            run = module.forward
+
+            def forward(x, *args, run=run, **kwargs):
+                if args or kwargs or not torch.is_tensor(x) or x.dim() != 3 or not torch.is_grad_enabled() or x.shape[0] * x.shape[1] <= TILE_TOKENS:
+                    return run(x, *args, **kwargs)
+                parts = [checkpoint(run, piece, use_reentrant=False) for piece in x.split(max(1, TILE_TOKENS // x.shape[0]), dim=1)]
+                return torch.cat(parts, 1)
+            module.forward = forward
+            module.__dict__["_layerpool_tiled"] = True
+
+
 class BlockCore:
     """A slice of the stack on one torch device: forward, backward, its own AdamW, and its state for checkpoints."""
 
     def __init__(self, blocks, first: int, rank: int, scale: float, lr: float, loss_scale: float = 1.0, checkpointing: bool = True,
                  mode: str = "lora", weight_decay: float = 0.0, targets: list[str] | None = None):
         import torch
+        tile_token_wise(blocks)
         self.layers, self.first = blocks, first
         self.adapter = True
         self.loss_scale, self.checkpointing, self.mode = loss_scale, checkpointing, mode
@@ -875,6 +1020,19 @@ class BlockCore:
     @property
     def last(self) -> int:
         return self.first + len(self.layers)
+
+    def decoded(self, parts: dict):
+        """Hidden states or gradients that came over the network, on this slice's device in its precision."""
+        import torch
+        from .codec import decode_into
+        shape = (parts["h"] if "h" in parts else parts.get("x", parts.get("q"))).shape
+        out = torch.empty(shape, dtype=self.dtype, device=self.device)
+        decode_into(parts, out)
+        return out
+
+    def encoded(self, value, mode: str) -> dict:
+        from .codec import encode_tensor
+        return encode_tensor(value, mode)
 
     def tensor(self, array: np.ndarray):
         import torch

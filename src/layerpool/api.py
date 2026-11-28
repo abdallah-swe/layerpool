@@ -96,20 +96,26 @@ class Run:
         old = self.job.get("micro_batch_size")
         if micro_rows:
             self.job["micro_batch_size"] = micro_rows
+        piece = self.model.__dict__.get("_layerpool_head")
+        head = piece["head"] if piece and piece["usable"]() else None
+        if head is not None:
+            piece["state"]["active"] = head
         try:
             device = self.model.device
             inputs = {k: v.to(device) if torch.is_tensor(v) else v for k, v in inputs.items()}
             out = self.model(input_ids=torch.tensor(ids, device=device), **inputs)
         finally:
             self.job["micro_batch_size"] = old
-        return out.logits
+            if head is not None:
+                piece["state"]["active"] = None
+        return out.logits, head
 
     @staticmethod
-    def _token_logprobs(logits, targets):
+    def _token_logprobs(logits, targets, head=None):
         import torch
         from .losses import token_logprobs
         t = torch.tensor(targets[:, 1:], device=logits.device).clamp(min=0)
-        return token_logprobs(logits[:, :-1], t)
+        return token_logprobs(logits[:, :-1], t, head)
 
     def forward_backward(self, input_ids, labels=None, weights=None, loss="ce", normalize="mean", micro_rows: int | None = None, data=None,
                          **inputs) -> Result:
@@ -122,8 +128,8 @@ class Run:
         ids, targets, w = self._prepare(input_ids, labels, weights)
         tokens = int((w > 0).sum())
         self.model.train()
-        logits = self._logits(ids, micro_rows, **inputs)
-        lp = self._token_logprobs(logits, targets).cpu()
+        logits, head = self._logits(ids, micro_rows, **inputs)
+        lp = self._token_logprobs(logits, targets, head).cpu()
         mask = torch.tensor(w)
         if callable(loss):
             value = loss(lp, mask, data)
@@ -146,13 +152,13 @@ class Run:
         self.ends.adapter = adapter
         try:
             with torch.no_grad():
-                logits = self._logits(ids, micro_rows, **inputs)
+                logits, head = self._logits(ids, micro_rows, **inputs)
         finally:
             self.ends.adapter = True
         if not metrics:
-            return self._token_logprobs(logits, targets).cpu().numpy()
+            return self._token_logprobs(logits, targets, head).cpu().numpy()
         from .losses import token_stats
-        lp, entropy, top1 = token_stats(logits[:, :-1], torch.tensor(targets[:, 1:], device=logits.device).clamp(min=0))
+        lp, entropy, top1 = token_stats(logits[:, :-1], torch.tensor(targets[:, 1:], device=logits.device).clamp(min=0), head)
         return Result(logprobs=lp.cpu().numpy(), entropy=entropy.cpu().numpy(), top1=top1.cpu().numpy())
 
     def _new_local_opt(self, lr: float):
@@ -198,6 +204,7 @@ class Run:
         self._loss_accum = None
         self._loss_parts = []
         self.step = record["step"] + 1
+        release_cached()
         return Result(record)
 
     def log(self, **metrics):
@@ -386,9 +393,13 @@ def best_device() -> str:
     return "cpu"
 
 
+TRAINING_PROCESS_GB = 2.0
+
+
 def _ends_gb(repo: str, lay: dict, dtype) -> float:
     """Memory the parts around the blocks take on this machine, from the checkpoint's tensor sizes, so the split can count it
-    before they are loaded (they load while the devices load their blocks)."""
+    before they are loaded (they load while the devices load their blocks), with what the training process itself holds
+    (PyTorch, the Trainer, the GPU's working buffers: about TRAINING_PROCESS_GB measured on a Mac)."""
     import torch
     from .blocks import block_keys
     from .job import tensor_bytes
@@ -399,7 +410,27 @@ def _ends_gb(repo: str, lay: dict, dtype) -> float:
     except Exception:
         return 0.5
     wide = torch.tensor([], dtype=dtype).element_size() if isinstance(dtype, torch.dtype) else 2
-    return round(held * max(1.0, wide / 2) / 1e9 + 0.5, 2)
+    return round(held * max(1.0, wide / 2) / 1e9 + TRAINING_PROCESS_GB, 2)
+
+
+def _ends_per_position(repo: str) -> float:
+    """Bytes the training code's machine holds per position of a batch in flight, beyond its weights: the hidden states going
+    to the devices and coming back and their gradients, in its own memory and as the 16-bit arrays that travel (measured on a
+    Mac: about 20 hidden-size floats of 16 bits)."""
+    try:
+        from .job import hf_config
+        text = hf_config(repo).get_text_config()
+        return float(getattr(text, "hidden_size", None) or getattr(text, "d_model", 1024)) * 40
+    except Exception:
+        return 0.0
+
+
+def release_cached():
+    """After a step, the memory PyTorch keeps for reuse on an Apple GPU goes back to the system: on a Mac that also trains as a
+    device, it is memory the device's layers need."""
+    import torch
+    if torch.backends.mps.is_available():
+        torch.mps.empty_cache()
 
 
 def _local_dtype(choice, mode: str, codec: str, device: str | None = None):
@@ -548,7 +579,7 @@ class Client:
                 job["micro"], job["micro_batch_size"] = 1, None
         if modules_to_save and dtype == "auto":
             local = torch.float32
-        job["driver"] = {"identities": _this_machine(), "gb": _ends_gb(model, job["layout"], local)}
+        job["driver"] = {"identities": _this_machine(), "gb": _ends_gb(model, job["layout"], local), "per_position": _ends_per_position(model)}
         job["config"] = dict(config or {})
         run_id = self._p.start_run(job, name)
         try:

@@ -8,7 +8,19 @@ import threading
 import numpy as np
 
 from .blocks import pack_args, unpack_args
-from .codec import decode, encode, pack, split_prefix, unpack, with_prefix
+from .codec import decode, decode_into, encode, encode_tensor, pack, split_prefix, unpack, with_prefix
+
+
+def _joined(parts: list[dict], dtype, device):
+    """The pieces' decoded arrays stacked along the batch, written straight into one tensor of this precision and device."""
+    import torch
+    shapes = [(p["h"] if "h" in p else p.get("x", p.get("q"))).shape for p in parts]
+    out = torch.empty((sum(s[0] for s in shapes), *shapes[0][1:]), dtype=dtype, device=device)
+    at = 0
+    for p, shape in zip(parts, shapes):
+        decode_into(p, out[at:at + shape[0]])
+        at += shape[0]
+    return out
 
 
 class Box:
@@ -22,6 +34,14 @@ class Box:
         self.dropped = False
 
 
+def _release_cached():
+    """Memory PyTorch keeps for reuse on an Apple GPU goes back to the system between the trips through the devices: on a long
+    sequence the output layer's pieces leave gigabytes cached, which a device on the same Mac needs."""
+    import torch
+    if torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+
+
 def _remote_function():
     import torch
 
@@ -29,7 +49,9 @@ def _remote_function():
         @staticmethod
         def forward(ctx, hidden, box, anchor, *sides):
             ctx.box = box
-            return box.ends.chain.forward(box, hidden.detach()).cpu()
+            out = box.ends.chain.forward(box, hidden.detach()).cpu()
+            _release_cached()
+            return out
 
         @staticmethod
         def backward(ctx, grad):
@@ -38,6 +60,7 @@ def _remote_function():
                 raise RuntimeError("layerpool: this output was dropped because another forward, an optimizer step or a save came before its "
                                    "backward(). Call backward() on each training output before the next forward.")
             g_hidden, g_sides, norm = box.ends.chain.backward(box, grad)
+            _release_cached()
             anchor = box.ends.anchor
             before = float(anchor.grad.item()) if anchor.grad is not None else 0.0
             box.ends.remote_norm = norm
@@ -79,6 +102,33 @@ def _stand_in_class():
                 return ends.shaped(hidden, self.index)
             return ends.shaped(ends.through(call), self.index)
     return StandIn
+
+
+PROBE_TOKENS = 16
+
+
+def _first_positions(length: int, n: int):
+    """A function that cuts block arguments to their first n positions: the sequence axis of hidden states and position tensors,
+    both axes of square masks. Anything else passes unchanged."""
+    import torch
+
+    def cut(v):
+        if isinstance(v, tuple):
+            return tuple(cut(x) for x in v)
+        if isinstance(v, list):
+            return [cut(x) for x in v]
+        if not torch.is_tensor(v) or length <= n:
+            return v
+        if v.dim() >= 2 and v.shape[-1] == length and v.shape[-2] == length:
+            return v[..., :n, :n]
+        if v.dim() >= 2 and v.shape[1] == length:
+            return v[:, :n]
+        if v.dim() == 1 and v.shape[0] == length:
+            return v[:n]
+        if v.dim() >= 2 and v.shape[-1] == length:
+            return v[..., :n]
+        return v
+    return cut
 
 
 class Ends:
@@ -140,7 +190,9 @@ class Ends:
         return kind([hidden] + extras)
 
     def probe(self, hidden, rest, kwargs, hidden_kw) -> tuple:
-        """How blocks of this model return their output, from one real block run on this input (its weights do not matter)."""
+        """How blocks of this model return their output, from one real block run on the first PROBE_TOKENS positions of this
+        input (its weights do not matter, and neither does the length: run on a long sequence here, its attention alone could take
+        gigabytes on this machine)."""
         import torch
         block = self._probe_block
         if block is None:
@@ -148,7 +200,10 @@ class Ends:
         try:
             with torch.no_grad():
                 param = next(block.parameters())
-                h = hidden.detach().to(param.device, param.dtype)
+                cut = _first_positions(hidden.shape[1] if hidden.dim() >= 2 else 0, PROBE_TOKENS)
+                h = cut(hidden.detach()).to(param.device, param.dtype)
+                kwargs = {k: cut(v) for k, v in kwargs.items()}
+                rest = tuple(cut(v) for v in rest)
                 kwargs = {k: (v.to(param.device) if torch.is_tensor(v) else v) for k, v in kwargs.items()}
                 rest = tuple(v.to(param.device) if torch.is_tensor(v) else v for v in rest)
                 out = block(**{hidden_kw: h}, **kwargs) if hidden_kw else block(h, *rest, **kwargs)
@@ -289,8 +344,7 @@ class PoolChain:
         for (a, b), tree, origin in zip(cuts, trees, origins):
             meta, arrays, micro_sides = pack_args(tree, carried=box.carried)
             sides.append([origin.get(id(s), (s, None, a, b)) for s in micro_sides])
-            h = hidden[a:b].detach().float().cpu().numpy()
-            messages.append(pack({"args": meta}, **with_prefix(encode(h, self.io_codec), "h_"), **with_prefix(arrays, "a_")))
+            messages.append(pack({"args": meta}, **with_prefix(encode_tensor(hidden[a:b], self.io_codec), "h_"), **with_prefix(arrays, "a_")))
         return cuts, messages, sides
 
     def forward(self, box, hidden):
@@ -330,17 +384,14 @@ class PoolChain:
         return self._join(got, hidden)
 
     def _join(self, outputs, like):
-        import torch
-        parts = [decode(split_prefix(unpack(o)[1], "h_")) for o in outputs]
-        return torch.tensor(np.concatenate(parts, 0), dtype=like.dtype, device=like.device)
+        return _joined([split_prefix(unpack(o)[1], "h_") for o in outputs], like.dtype, like.device)
 
     def backward(self, box, grad):
         import torch
         state = box.state
         if self.pending is box:
             self.pending = None
-        g = grad.detach().float().cpu().numpy()
-        cots = [pack(None, **with_prefix(encode(g[a:b], self.io_codec), "g_")) for a, b in state["cuts"]]
+        cots = [pack(None, **with_prefix(encode_tensor(grad[a:b], self.io_codec), "g_")) for a, b in state["cuts"]]
         if state["redo"]:
             self.drop_pending(redo=True)
             result = self.pool.forward_backward(state["messages"], lambda outputs: cots, tokens=0,
@@ -358,7 +409,7 @@ class PoolChain:
             rows = []
             for m, blob in enumerate(result["grads"]):
                 arrays = unpack(blob)[1]
-                rows.append(decode(split_prefix(arrays, "g_")))
+                rows.append(split_prefix(arrays, "g_"))
                 for k, (orig, dim, a, b) in enumerate(state["sides"][m]):
                     if not any(name.startswith(f"s{k}_") for name in arrays):
                         continue
@@ -374,7 +425,7 @@ class PoolChain:
                         side_grads[i][:, a:b] += piece
                     else:
                         side_grads[i] += piece
-            g_hidden = torch.tensor(np.concatenate(rows, 0), dtype=box.hidden.dtype)
+            g_hidden = _joined(rows, box.hidden.dtype, "cpu")
             side_grads = [None if v is None else v.to(s.dtype) for v, s in zip(side_grads, box.sides)]
         return g_hidden, side_grads, norm
 

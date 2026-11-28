@@ -242,7 +242,7 @@ Each device has its own settings too, in the dashboard, with `layerpool set DEVI
 
 | Setting | What it does |
 | --- | --- |
-| `--cap-gb 8` | the most memory layerpool may use there: GPU memory on a machine with NVIDIA or AMD GPUs (all the GPUs it trains on together), the shared memory on a Mac, RAM on a computer that trains on its CPU. Default: what it can spare (about 92% of each GPU, 60% of a Mac's memory, half the RAM) |
+| `--cap-gb 8` | the most memory layerpool may use there: GPU memory on a machine with NVIDIA or AMD GPUs (all the GPUs it trains on together), the shared memory on a Mac, RAM on a computer that trains on its CPU. Default: what it can spare (about 92% of each GPU; on a Mac 60% of its memory and on a CPU half the RAM, in both cases no more than what other programs leave free when it joins, less 2 GB) |
 | `--gpu-cap 0=6,1=10` | on a machine with several GPUs, the most memory of each one, in GB |
 | `--gpus 0,2` | on a machine with several GPUs, the ones to train on (default: all) |
 | `--ram-cap 12` | on a machine with GPUs, GB of RAM it may also use for layers that do not fit its GPUs; its CPU runs those, more slowly, so layerpool gives it only as many as pay off (default: off) |
@@ -319,6 +319,22 @@ dashboard or with `layerpool approve CODE`.
 
 <sub>From each project's documentation, November 2026.</sub>
 
+## Benchmarks
+
+LoRA (r=16) on Qwen3 models with sequences of 16,384 tokens, one sequence per step, on WikiText-103. Every GPU is an NVIDIA T4
+(16 GB). "Two GPUs" are two T4s in different places, joined over the internet through layerpool's tunnels. Times are the median
+of the last three of five steps.
+
+| Model | PEFT, one GPU | layerpool, one GPU | layerpool, two GPUs over the internet |
+| :--- | :---: | :---: | :---: |
+| Qwen3-0.6B | out of memory | 26.6 s/step · 616 tokens/s | 32.8 s/step · 500 tokens/s |
+| Qwen3-1.7B | out of memory | 49.6 s/step · 330 tokens/s | 52.9 s/step · 310 tokens/s |
+| Qwen3-4B (4-bit) | out of memory | 107 s/step · 153 tokens/s | 108.5 s/step · 151 tokens/s |
+| Qwen3-8B (4-bit) | out of memory | out of memory | 147.8 s/step · 111 tokens/s |
+
+PEFT ran with gradient checkpointing. The loss fell in every run (Qwen3-8B: 2.28 to 2.02 in five steps). With one sequence per
+step the GPUs work in turn, so the second GPU adds memory rather than speed: it is what lets Qwen3-8B train at this length.
+
 ## FAQ
 
 <details>
@@ -349,9 +365,8 @@ the outputs of each block (`output_hidden_states`, `output_attentions`, `use_wei
 <summary><b>How fast is it?</b></summary>
 
 Devices pass activations to each other at every step, so the network often sets the pace: it is slower than one GPU that holds
-the whole model, and the point is to train models that do not fit any one of your devices. For example, QLoRA on Qwen3-8B
-(4-bit) split over an M5 Pro MacBook, a cloud T4 and a Kaggle notebook with two T4s, all over internet tunnels, trained at about
-75 tokens per second (sequences of 256 tokens, batches of 8). Models with linear-attention blocks (Qwen3.5, Qwen3-Next) run them much faster on NVIDIA GPUs
+the whole model, and the point is to train models that do not fit any one of your devices. [Benchmarks](#benchmarks) has
+measured numbers. Models with linear-attention blocks (Qwen3.5, Qwen3-Next) run them much faster on NVIDIA GPUs
 with `pip install flash-linear-attention causal-conv1d`; the pool says which devices lack them.
 
 The devices work at the same time only when a batch has several pieces to pass along: give the Trainer a bigger

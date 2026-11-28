@@ -31,6 +31,46 @@ def encode(x: np.ndarray, mode: str = "int8", outliers: int = 8) -> dict[str, np
     return out
 
 
+ROWS_AT_ONCE = 4096
+
+
+def encode_tensor(t, mode: str = "fp16") -> dict[str, np.ndarray]:
+    """encode() straight from a torch tensor on its own device, a few thousand positions at a time: the same arrays, without a
+    float32 copy of the whole tensor on the device and another in this process."""
+    import torch
+    if mode not in ("fp16", "fp32") or t.dim() == 0 or t.numel() == 0:
+        return encode(t.detach().float().cpu().numpy(), mode)
+    t = t.detach()
+    if mode == "fp32":
+        return {"x": t.float().cpu().numpy()}
+    if not bool(torch.isfinite(t).all()):
+        return {"x": t.float().cpu().numpy()}
+    flat = t.reshape(-1, t.shape[-1])
+    h = np.empty(flat.shape, np.float16)
+    scale = np.empty((flat.shape[0], 1), np.float32)
+    for i in range(0, flat.shape[0], ROWS_AT_ONCE):
+        x = flat[i:i + ROWS_AT_ONCE].float()
+        s = x.abs().amax(-1, keepdim=True) + 1e-30
+        h[i:i + ROWS_AT_ONCE] = (x / s).half().cpu().numpy()
+        scale[i:i + ROWS_AT_ONCE] = s.cpu().numpy()
+    return {"h": h.reshape(t.shape), "s": scale.reshape(*t.shape[:-1], 1)}
+
+
+def decode_into(parts: dict[str, np.ndarray], out) -> None:
+    """decode() into a torch tensor (any device and precision), a few thousand positions at a time, without a float32 copy of
+    the whole array."""
+    import torch
+    if "h" not in parts:
+        out.copy_(torch.from_numpy(decode(parts)))
+        return
+    h = torch.from_numpy(parts["h"]).reshape(-1, parts["h"].shape[-1])
+    s = torch.from_numpy(parts["s"]).reshape(-1, 1)
+    flat = out.view(-1, out.shape[-1])
+    for i in range(0, h.shape[0], ROWS_AT_ONCE):
+        piece = h[i:i + ROWS_AT_ONCE].to(out.device).float() * s[i:i + ROWS_AT_ONCE].to(out.device)
+        flat[i:i + ROWS_AT_ONCE] = piece.to(out.dtype)
+
+
 def decode(parts: dict[str, np.ndarray]) -> np.ndarray:
     if "x" in parts:
         return parts["x"].astype(np.float32)

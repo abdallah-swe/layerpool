@@ -14,52 +14,81 @@ def _piece_rows(vocab: int) -> int:
     return max(1, PIECE_BYTES // (4 * vocab))
 
 
-def _piece_logprobs(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-    x = logits.float()
+class Head:
+    """The model's output layer as the loss runs it, on a few hundred positions at a time: hidden states in, logits out."""
+
+    def __init__(self, run, vocab: int):
+        self.run, self.vocab = run, vocab
+
+    def __call__(self, hidden: torch.Tensor) -> torch.Tensor:
+        return self.run(hidden)
+
+
+def _piece_logprobs(logits: torch.Tensor, targets: torch.Tensor, head: Head | None = None) -> torch.Tensor:
+    x = (logits if head is None else head(logits)).float()
     return x.gather(-1, targets[:, None]).squeeze(-1) - torch.logsumexp(x, -1)
 
 
-def token_logprobs(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+def token_logprobs(logits: torch.Tensor, targets: torch.Tensor, head: Head | None = None) -> torch.Tensor:
     """log p(target) for every position, shape targets.shape, without a float32 copy of the whole logits tensor: the rows go
-    through in pieces of about PIECE_BYTES, and in training each piece is recomputed in the backward pass instead of kept."""
-    vocab = logits.shape[-1]
-    flat, t = logits.reshape(-1, vocab), targets.reshape(-1).to(logits.device)
+    through in pieces of about PIECE_BYTES, and in training each piece is recomputed in the backward pass instead of kept.
+    With a head, `logits` are the hidden states before the output layer, and no piece's logits outlive the piece."""
+    vocab = logits.shape[-1] if head is None else head.vocab
+    flat, t = logits.reshape(-1, logits.shape[-1]), targets.reshape(-1).to(logits.device)
     rows = _piece_rows(vocab)
     if flat.shape[0] <= rows:
-        return _piece_logprobs(flat, t).view(targets.shape)
-    keep = torch.is_grad_enabled() and flat.requires_grad
-    parts = [checkpoint(_piece_logprobs, x, y, use_reentrant=False) if keep else _piece_logprobs(x, y)
+        return _piece_logprobs(flat, t, head).view(targets.shape)
+    keep = torch.is_grad_enabled() and (flat.requires_grad or head is not None)
+    parts = [checkpoint(_piece_logprobs, x, y, head, use_reentrant=False) if keep else _piece_logprobs(x, y, head)
              for x, y in zip(flat.split(rows), t.split(rows))]
     return torch.cat(parts).view(targets.shape)
 
 
-def token_stats(logits: torch.Tensor, targets: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def token_stats(logits: torch.Tensor, targets: torch.Tensor, head: Head | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """log p(target), the entropy of each next-token distribution, and whether the target was the most likely token, piece by
-    piece (no gradients)."""
-    vocab = logits.shape[-1]
-    flat, t = logits.reshape(-1, vocab), targets.reshape(-1).to(logits.device)
+    piece (no gradients). With a head, `logits` are the hidden states before the output layer."""
+    vocab = logits.shape[-1] if head is None else head.vocab
+    flat, t = logits.reshape(-1, logits.shape[-1]), targets.reshape(-1).to(logits.device)
     lp, entropy, top1 = [], [], []
     with torch.no_grad():
         for x, y in zip(flat.split(_piece_rows(vocab)), t.split(_piece_rows(vocab))):
-            logp = torch.log_softmax(x.float(), -1)
+            logp = torch.log_softmax((x if head is None else head(x)).float(), -1)
             lp.append(logp.gather(-1, y[:, None]).squeeze(-1))
             entropy.append(-(logp.exp() * logp).sum(-1))
             top1.append((logp.argmax(-1) == y).float())
     return tuple(torch.cat(v).view(targets.shape) for v in (lp, entropy, top1))
 
 
-def lean_causal_loss(original):
+def _release_cached():
+    """The output layer's pieces leave their memory cached for reuse; on an Apple GPU it goes back to the system, since a device
+    on the same Mac needs it."""
+    if torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+
+
+def _released(grad):
+    _release_cached()
+    return grad
+
+
+def lean_causal_loss(original, head_state: dict | None = None):
     """transformers' causal LM loss computed with token_logprobs when the logits are large, so a model with a big vocabulary does
-    not hold float32 copies of all of them (the loss and its gradients are the same); small logits go to `original`."""
+    not hold float32 copies of all of them (the loss and its gradients are the same); small logits go to `original`. While
+    head_state["active"] holds a Head, the model's forward hands over hidden states instead of logits (see
+    blocks._piece_head), and the output layer runs here piece by piece."""
     def loss(logits, labels, vocab_size, num_items_in_batch=None, ignore_index=-100, shift_labels=None, **kwargs):
-        if logits.numel() <= 2 * _piece_rows(vocab_size) * vocab_size:
+        head = head_state.get("active") if head_state else None
+        if head is None and logits.numel() <= 2 * _piece_rows(vocab_size) * vocab_size:
             return original(logits, labels, vocab_size, num_items_in_batch=num_items_in_batch, ignore_index=ignore_index,
                             shift_labels=shift_labels, **kwargs)
         if shift_labels is None:
             shift_labels = F.pad(labels, (0, 1), value=ignore_index)[..., 1:]
         t = shift_labels.reshape(-1).to(logits.device)
         counted = t != ignore_index
-        lp = token_logprobs(logits.reshape(-1, vocab_size), t.masked_fill(~counted, 0))
+        if head is not None and logits.requires_grad:
+            logits.register_hook(_released)
+        lp = token_logprobs(logits.reshape(-1, logits.shape[-1]), t.masked_fill(~counted, 0), head)
+        _release_cached()
         total = -(lp * counted).sum()
         if num_items_in_batch is None:
             return total / counted.sum()

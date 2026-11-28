@@ -43,9 +43,16 @@ def _block_shape(config, lay: dict) -> tuple[int, int]:
     return params, lora
 
 
-def estimate(repo: str, lay: dict, rank: int, seq: int, batch: int, micro: int, mode: str = "lora", config=None, stack: str | None = None) -> dict:
+ASSUMED_BATCH_TOKENS = 4096
+
+
+def estimate(repo: str, lay: dict, rank: int, seq: int, batch: int, micro: int, mode: str = "lora", config=None, stack: str | None = None,
+             engine: str = "torch") -> dict:
     """Memory of one block on a device: its weights (as stored), the trainable part with its AdamW state, and the saved inputs of
-    every micro-batch in flight."""
+    every micro-batch in flight; and what one block's backward pass needs on top, measured per position: with PyTorch attention
+    and norms over the whole piece and the feed-forward part one tile at a time (blocks.tile_token_wise); with MLX the attention
+    part over the whole piece and the rest one tile at a time (mlx_backend._two_phase_vjp), with the float32 arrays that bring
+    hidden states and gradients in and out (on a Mac they share the GPU's memory)."""
     config = config or hf_config(repo)
     text = config.get_text_config()
     hidden = getattr(text, "hidden_size", None) or getattr(config, "d_model", 1024)
@@ -65,7 +72,14 @@ def estimate(repo: str, lay: dict, rank: int, seq: int, batch: int, micro: int, 
         except Exception:
             stored = params * 2
         per_block = stored + lora * rank * 4 * 4
-    peak = batch * seq * (3 * inner + 6 * hidden) * 2 + batch * seq * seq * 2
+    heads = getattr(text, "num_attention_heads", None)
+    width = heads * (getattr(text, "head_dim", None) or hidden // heads) if heads else hidden
+    from .blocks import TILE_TOKENS
+    positions = batch * seq
+    if engine == "mlx":
+        peak = (positions * (6 * hidden + 26 * width) + min(positions, TILE_TOKENS) * 3 * inner) * 2 + positions * hidden * 4 * 6
+    else:
+        peak = (positions * (6 * hidden + 10 * width) + min(positions, TILE_TOKENS) * 3 * inner) * 2
     return {"layers": lay["n"], "layer_gb": round((per_block + saved_inputs) / 1e9, 4), "overhead_gb": round(0.8 + peak / 1e9, 3)}
 
 
@@ -130,17 +144,19 @@ def build_job(model: str, mlx_model: str | None = None, mode: str = "lora", rank
     vocab = getattr(text, "vocab_size", None)
     if vocab and not 0 <= int(pad) < vocab:
         pad = 0
-    sizes = {"torch": estimate(model, lay, rank, seq, micro_batch_size or 1, micro, mode, config)}
-    if mlx_model and mlx_ok:
+    flight = micro if micro_batch_size else max(1, min(micro, ASSUMED_BATCH_TOKENS // max(1, int(seq))))
+    sizes = {"torch": estimate(model, lay, rank, seq, micro_batch_size or 1, flight, mode, config)}
+    if mlx_ok:
         try:
-            sizes["mlx"] = estimate(mlx_model, lay, rank, seq, micro_batch_size or 1, micro, mode, config)
+            sizes["mlx"] = estimate(mlx_model or model, lay, rank, seq, micro_batch_size or 1, flight, mode, config,
+                                    stack="model.layers" if mlx_model else None, engine="mlx")
         except Exception:
             pass
     job = {"repo": model, "mlx_repo": mlx_model if mlx_ok else None, "kind": kind, "mode": mode, "random_init": random_init, "rank": rank,
            "scale": (alpha or 2 * rank) / rank, "lr": lr, "schedule": schedule, "warmup": warmup, "min_lr_ratio": min_lr_ratio,
            "weight_decay": weight_decay, "micro": micro, "micro_batch_size": micro_batch_size, "codec": codec, "ckpt_every": ckpt_every,
            "loss_scale": 1024.0, "loss_scale_max": 1024.0, "checkpointing": True, "peer_replicas": "auto", "rebalance": True, "rebalance_cost_s": 60, "streams": 3, "pad_id": int(pad),
-           "expected_steps": expected_steps, "seq": seq, "sizes": sizes, "auto": auto, "layout": lay, "mlx_ok": mlx_ok,
+           "expected_steps": expected_steps, "seq": seq, "flight": flight, "sizes": sizes, "auto": auto, "layout": lay, "mlx_ok": mlx_ok,
            "model_type": model_type, "linear_attention": "linear_attention" in (getattr(text, "layer_types", None) or []),
            **sizes["torch"]}
     if guessed:

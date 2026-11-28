@@ -18,7 +18,7 @@ import warnings
 import torch
 from torch.optim.optimizer import register_optimizer_step_pre_hook
 
-from .api import connect
+from .api import connect, release_cached
 from .blocks import load_config
 
 _runs: dict = {}
@@ -49,6 +49,7 @@ def _optimizer_step(run, optimizer, group):
     ends.remote_norm = 0.0
     run._loss_accum = None
     run._loss_parts = []
+    release_cached()
 
 
 register_optimizer_step_pre_hook(_step_hook)
