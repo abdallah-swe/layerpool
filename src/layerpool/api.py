@@ -9,13 +9,13 @@ import webbrowser
 import numpy as np
 
 from . import __version__, selfcheck, trainers
-from .blocks import BETAS, EPS, load_ends
+from .blocks import BETAS, EPS, changed_for_blocks, load_config, load_ends, targeted
 from .control import ControlServer, RemoteError, RemotePool, find_local
 from .driver import Ends, PoolChain
 from .export import BLOCKS_FILE, ENDS_FILE, add_saved_modules, write_ends
 from .job import build_job
 from .pool import OPTIMIZER_FILE, Pool, PoolError, scheduled_lr
-from .worker import Worker, cuda_problem, device_identity, native_bf16, stored_identity
+from .worker import Worker, cuda_problem, device_identity, native_bf16, stored_identity, train_dtype
 
 STATE_DIR = os.path.join(os.path.expanduser("~"), ".layerpool")
 
@@ -54,6 +54,7 @@ class Run:
         self._ended = False
         atexit.register(self._end_at_exit)
         self.step = 0
+        self.first_step = 0
         self.metrics: list[dict] = []
         self._loss_accum = None
         self._loss_parts: list[tuple[float, int | None]] = []
@@ -89,6 +90,9 @@ class Run:
         else:
             w = np.asarray(weights, np.float32)
             w = w[:, 1:] if w.shape[1] == ids.shape[1] else w
+            if w.shape != targets[:, 1:].shape:
+                raise ValueError(f"weights of shape {np.shape(weights)} do not fit tokens of shape {ids.shape}")
+            w = w * (targets[:, 1:] != -100)
         return ids, targets, w
 
     def _logits(self, ids: np.ndarray, micro_rows: int | None, **inputs):
@@ -150,13 +154,17 @@ class Run:
         import torch
         ids, targets, _ = self._prepare(input_ids, labels)
         self.ends.adapter = adapter
+        training = self.model.training
+        self.model.eval()
         try:
             with torch.no_grad():
                 logits, head = self._logits(ids, micro_rows, **inputs)
         finally:
             self.ends.adapter = True
+            self.model.train(training)
         if not metrics:
-            return self._token_logprobs(logits, targets, head).cpu().numpy()
+            with torch.no_grad():
+                return self._token_logprobs(logits, targets, head).cpu().numpy()
         from .losses import token_stats
         lp, entropy, top1 = token_stats(logits[:, :-1], torch.tensor(targets[:, 1:], device=logits.device).clamp(min=0), head)
         return Result(logprobs=lp.cpu().numpy(), entropy=entropy.cpu().numpy(), top1=top1.cpu().numpy())
@@ -218,6 +226,16 @@ class Run:
         self.ends.chain.drop_pending()
         path = os.path.abspath(path)
         self.pool.export(path, dtype, self.metrics, optimizer=optimizer)
+        for name in (LOCAL_OPTIMIZER_FILE, *(() if optimizer else (OPTIMIZER_FILE, LOCAL_FILE))):
+            if os.path.exists(os.path.join(path, name)):
+                os.remove(os.path.join(path, name))
+        if self.first_step:
+            info_path = os.path.join(path, "layerpool_run.json")
+            with open(info_path, encoding="utf-8") as f:
+                info = json.load(f)
+            info["steps"] += self.first_step
+            with open(info_path, "w", encoding="utf-8") as f:
+                json.dump(info, f, indent=1)
         if self.job.get("mode") == "full":
             write_ends(self.model, path, self.job, dtype)
         elif self.job.get("modules_to_save"):
@@ -261,6 +279,10 @@ class Run:
                     found[f"{module}.{which.split('.')[0]}"] = value
                 else:
                     local[name] = torch.from_numpy(value)
+            extra = sorted({k.split(".", 1)[1].rsplit(".", 1)[0] for k in found if not targeted(k.rsplit(".", 1)[0], self.job.get("target_modules"))})
+            if extra:
+                raise ValueError(f"{path} trained layers this run leaves out ({', '.join(extra[:8])}): start the run with target_modules "
+                                 "that name them too")
             remote = remote if remote is not None else found
         if os.path.exists(where(LOCAL_FILE)):
             local = {**local, **load_torch(where(LOCAL_FILE))}
@@ -272,6 +294,9 @@ class Run:
             with torch.no_grad():
                 for k, v in local.items():
                     names[k].copy_(v.to(names[k].dtype))
+        self._local_opt = None
+        for p in self._local_params():
+            p.grad = None
         if os.path.exists(where(LOCAL_OPTIMIZER_FILE)) and self._local_params():
             self._local_opt = self._new_local_opt(self.job["lr"])
             self._local_opt.load_state_dict(torch.load(where(LOCAL_OPTIMIZER_FILE), weights_only=True))
@@ -446,11 +471,11 @@ def _local_dtype(choice, mode: str, codec: str, device: str | None = None):
     if mode == "full" or codec == "fp32" or device == "cpu":
         return torch.float32
     if device == "mps":
-        return torch.bfloat16
+        return torch.bfloat16 if train_dtype("mps") == torch.bfloat16 else torch.float32
     if torch.cuda.is_available() and cuda_problem() is None:
         return torch.bfloat16 if native_bf16() else torch.float32
     if torch.backends.mps.is_available():
-        return torch.bfloat16
+        return torch.bfloat16 if train_dtype("mps") == torch.bfloat16 else torch.float32
     return torch.float32
 
 
@@ -581,6 +606,7 @@ class Client:
             local = torch.float32
         job["driver"] = {"identities": _this_machine(), "gb": _ends_gb(model, job["layout"], local), "per_position": _ends_per_position(model)}
         job["config"] = dict(config or {})
+        job["block_config"] = changed_for_blocks(load_config(model), config, job["layout"])
         run_id = self._p.start_run(job, name)
         try:
             here, local = self._load_ends(model, job, local, mode, modules_to_save, dtype, random_init, config, attn_implementation, say)
@@ -703,7 +729,7 @@ def connect(url: str | None = None, token: str | None = None, start_if_missing: 
                             "the pool `layerpool up` started on this computer") from None
         except OSError:
             raise PoolError(f"cannot reach a pool at {url}: is `layerpool up` running there?") from None
-        if theirs and theirs.split(".")[:2] != __version__.split(".")[:2]:
+        if theirs and theirs != __version__:
             raise RuntimeError(f"the pool runs layerpool {theirs} and this script {__version__}: install the same version in both "
                                f"(pip install layerpool=={theirs})")
         return Client(remote=remote)

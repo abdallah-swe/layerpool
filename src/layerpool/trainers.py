@@ -1,4 +1,5 @@
 import random
+import warnings
 
 import numpy as np
 
@@ -15,13 +16,17 @@ def _pack(rows: list, tokenizer, seq: int, assistant_only: bool) -> tuple[np.nda
     count = len(stream) // seq
     if count == 0:
         raise ValueError(f"the data has {len(stream)} tokens, fewer than one sequence of {seq}")
-    return np.array(stream[:count * seq]).reshape(count, seq), np.array(targets[:count * seq]).reshape(count, seq)
+    ids, labels = np.array(stream[:count * seq]).reshape(count, seq), np.array(targets[:count * seq]).reshape(count, seq)
+    learned = (labels[:, 1:] != -100).any(1)
+    if not learned.any():
+        raise ValueError("the data has no reply to learn from in any sequence; raise seq, or train on every token (train_on: all)")
+    return ids[learned], labels[learned]
 
 
 def _pair(tokenizer, row: dict, seq: int) -> tuple:
     out = []
     for side in ("chosen", "rejected"):
-        ids, labels = encode_row(tokenizer, row[side])
+        ids, labels = encode_row(tokenizer, row[side], last_only=True)
         out.append((ids[:seq], labels[:seq]))
     return out
 
@@ -44,6 +49,8 @@ def train(run, data, method="sft", steps=None, epochs=1.0, batch_size=8, seq=Non
     if tok is None:
         raise ValueError("this run has no tokenizer; pass tokenized batches to forward_backward instead")
     seq = seq or run.job.get("seq", 512)
+    if not run.step and not run.first_step:
+        run.first_step = start_step
     rows = load(data, method, split, subset)
     rng = random.Random(seed)
     history = []
@@ -67,7 +74,13 @@ def train(run, data, method="sft", steps=None, epochs=1.0, batch_size=8, seq=Non
                 on_step(record)
         return history
     import torch
-    pairs = [_pair(tok, row, seq) for row in rows]
+    made = [_pair(tok, row, seq) for row in rows]
+    pairs = [p for p in made if all(any(t != -100 for t in labels[1:]) for _, labels in p)]
+    if not pairs:
+        raise ValueError(f"no pair has a reply within {seq} tokens: the prompts fill the whole sequence; raise seq")
+    if len(pairs) < len(made):
+        warnings.warn(f"layerpool: left out {len(made) - len(pairs)} of {len(made)} pairs: their prompt leaves no room for the reply within "
+                      f"{seq} tokens (raise seq to keep them)", stacklevel=2)
     pad = run.job.get("pad_id", 0)
 
     def batch(index):

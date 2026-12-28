@@ -125,7 +125,7 @@ def write_ends(model, out_dir: str, job: dict, dtype: str = "bfloat16"):
         if k.startswith(stack) or k == "layerpool_anchor" or v.data_ptr() in seen:
             continue
         seen.add(v.data_ptr())
-        unique[k] = v.detach().to(target).contiguous()
+        unique[k] = (v.detach().to(target) if v.is_floating_point() else v.detach()).contiguous()
     save_file(unique, os.path.join(out_dir, ENDS_FILE), metadata={"format": "pt"})
     index = {}
     for name in (BLOCKS_FILE, ENDS_FILE):

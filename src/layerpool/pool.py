@@ -215,14 +215,12 @@ class Pool:
         self._replayed_epoch = -1
         self._good_steps = 0
         self.accum = {"loss": None, "tokens": 0, "started": None}
-        self._own_ckpt = ckpt_dir is None
-        if ckpt_dir is None:
-            os.makedirs(CKPT_ROOT, exist_ok=True)
-            ckpt_dir = tempfile.mkdtemp(prefix="pool_", dir=CKPT_ROOT)
-        self.ckpt_dir = ckpt_dir
-        os.makedirs(self.ckpt_dir, exist_ok=True)
+        root = ckpt_dir or CKPT_ROOT
+        os.makedirs(root, exist_ok=True)
+        self.ckpt_dir = tempfile.mkdtemp(prefix="pool_", dir=root)
         self.ckpt: dict[int, dict[int, set[str]]] = {}
         self.restore = -1
+        self._forced: int | None = None
         self.protect: int | None = None
         self.max_failures = max_failures
         self.history: list[dict] = []
@@ -337,7 +335,7 @@ class Pool:
         except PoolError as e:
             return 400, {"error": str(e)}
         with self.cond:
-            if info.get("version") and info["version"].split(".")[:2] != __version__.split(".")[:2]:
+            if info.get("version") and info["version"] != __version__:
                 return 409, {"error": f"this pool runs layerpool {__version__}, the device has {info['version']}: run pip install -U layerpool=={__version__}"}
             theirs = str((info.get("libraries") or {}).get("transformers") or "")
             ours = _transformers_version()
@@ -346,12 +344,18 @@ class Pool:
                                       f"for example pip install \"transformers=={ours}\""}
             if theirs and ours and theirs.split(".")[:2] != ours.split(".")[:2]:
                 self.event(f"note: {info['name']} has transformers {theirs} and this pool {ours}; the same version everywhere is safest")
+            used = query.get("_invite")
+            if used:
+                invite = self.invites.get(used)
+                if invite is None or (not invite["reusable"] and invite.get("by", info["token"]) != info["token"]):
+                    return 403, {"error": "this join code was used already; create a new one from the dashboard or `layerpool invite`"}
+                invite["by"] = info["token"]
             identity = info.get("identity")
             wid = self.identities.get(identity) if identity else None
             if wid is None or wid not in self.workers or self.workers[wid].get("removed"):
                 if wid is None or self.workers.get(wid, {}).get("removed"):
-                    used = set(self.workers) | set(self.identities.values())
-                    wid = next(f"w{k}" for k in range(len(used) + 1) if f"w{k}" not in used)
+                    taken = set(self.workers) | set(self.identities.values())
+                    wid = next(f"w{k}" for k in range(len(taken) + 1) if f"w{k}" not in taken)
                 if identity:
                     self.identities[identity] = wid
                 settings = {"version": 1, "name": info["name"], "cap_gb": None, "enabled": True}
@@ -390,9 +394,6 @@ class Pool:
             for t, w in [(t, w) for t, w in self.device_tokens.items() if w == wid]:
                 del self.device_tokens[t]
             self.device_tokens[device_token] = wid
-            used = query.get("_invite")
-            if used in self.invites and not self.invites[used]["reusable"]:
-                del self.invites[used]
             self._save_state()
         return 200, {"wid": wid, "token": device_token, "heartbeat": max(0.5, min(5.0, self.heartbeat_timeout / 4)), "settings": self.workers[wid]["settings"]}
 
@@ -539,10 +540,15 @@ class Pool:
                 self._replan(f"{info['name']} dropped out")
 
     def _fail(self, query, body):
+        stale = lambda: "epoch" in query and int(query["epoch"]) != self.epoch
+        if stale():
+            return 200, b""
         blame = query.get("blame")
         if blame in self.workers and not self._answers(blame):
             with self.cond:
                 self._seen(query)
+                if stale():
+                    return 200, b""
                 self._lose(blame, f"does not answer ({self.workers[query['w']]['name']} could not reach it)")
             return 200, b""
         with self.cond:
@@ -550,6 +556,13 @@ class Pool:
             info = self.workers[query["w"]]
             if query.get("switched") and self.job is not None:
                 info["no_mlx"] = self.job["repo"]
+            if stale():
+                return 200, b""
+            if query.get("resync"):
+                if self.job is not None:
+                    self._replan(f"{info['name']} lost touch with the pool and starts again from the last checkpoint")
+                return 200, b""
+            if query.get("switched") and self.job is not None:
                 self._replan(f"{info['name']} trains this model with PyTorch instead of MLX, which failed on it: {body.decode()[:200]}")
                 return 200, b""
             oom = _number(query.get("oom"))
@@ -578,8 +591,24 @@ class Pool:
     def _units(self) -> list[int]:
         return list(range(self.job["layers"]))
 
-    def _path(self, unit: int, step: int) -> str:
-        return os.path.join(self.ckpt_dir, f"{self.run_id}_{unit}_{step}.npz")
+    def _path(self, unit: int, step: int, run: str | None = None) -> str:
+        return os.path.join(self.ckpt_dir, f"{run or self.run_id}_{unit}_{step}.npz")
+
+    def _receive(self, query, body, suffix: str = "") -> str | None:
+        """A device's upload written under the run it names, or None when that run is not the current one."""
+        run = query.get("run") or self.run_id
+        path = self._path(int(query["layer"]), int(query["step"]), os.path.basename(str(run))) + suffix
+        if run != self.run_id:
+            return None
+        part = f"{path}.{secrets.token_hex(4)}.part"
+        with open(part, "wb") as f:
+            f.write(body)
+        with self.cond:
+            if run != self.run_id or self.job is None:
+                os.remove(part)
+                return None
+            replace_file(part, path)
+        return run
 
     def _available(self, unit: int, step: int) -> bool:
         holders = self.ckpt.get(unit, {}).get(step, set())
@@ -626,33 +655,25 @@ class Pool:
         self.ckpt.setdefault(unit, {}).setdefault(step, set()).add(holder)
 
     def _ckpt_put(self, query, body):
-        if query.get("run") and query["run"] != self.run_id:
-            return 409, {"error": "this checkpoint belongs to a run that has ended"}
-        unit, step = int(query["layer"]), int(query["step"])
-        path = self._path(unit, step)
-        with open(path + ".part", "wb") as f:
-            f.write(body)
-        replace_file(path + ".part", path)
+        run = self._receive(query, body)
         with self.cond:
-            self._add(unit, step, "coord")
+            if run is None or run != self.run_id:
+                return 409, {"error": "this checkpoint belongs to a run that has ended"}
+            self._add(int(query["layer"]), int(query["step"]), "coord")
             self._prune()
             self.cond.notify_all()
         return 200, b""
 
     def _export_put(self, query, body):
-        if query.get("run") and query["run"] != self.run_id:
+        if self._receive(query, body, ".weights") is None:
             return 409, {"error": "this export belongs to a run that has ended"}
-        path = self._path(int(query["layer"]), int(query["step"])) + ".weights"
-        with open(path + ".part", "wb") as f:
-            f.write(body)
-        replace_file(path + ".part", path)
         return 200, b""
 
     def _have(self, query, body):
         info = json.loads(body)
-        if query.get("run") and query["run"] != self.run_id:
-            return 409, {"error": "this checkpoint belongs to a run that has ended"}
         with self.cond:
+            if query.get("run") and query["run"] != self.run_id:
+                return 409, {"error": "this checkpoint belongs to a run that has ended"}
             self._seen(query)
             for unit in info["layers"]:
                 for holder in info["holders"]:
@@ -747,7 +768,7 @@ class Pool:
         if job["kind"] != "q4":
             return list(alive)
         return [w for w in alive if (kind(w) == "cuda" and self.workers[w]["devices"][0].get("q4", True) and self._has_bnb(w))
-                or (kind(w) == "mlx" and job.get("mlx_repo"))]
+                or (kind(w) == "mlx" and job.get("mlx_repo") and not job.get("block_config"))]
 
     def _tell_slow_kernels(self, workers: list[str]):
         """A model with linear-attention blocks (Qwen3.5, Qwen3-Next) runs them far faster on NVIDIA GPUs with
@@ -850,7 +871,7 @@ class Pool:
     def _engine(self, info: dict) -> str:
         """What the device trains this run with: "mlx", "mps" (a Mac with PyTorch, for models MLX does not run), "cuda" or "cpu"."""
         kind = info["devices"][0]["kind"]
-        if kind == "mlx" and not (self._job() and self._job().get("mlx_ok") and info.get("backend") == "mlx"
+        if kind == "mlx" and not (self._job() and self._job().get("mlx_ok") and not self._job().get("block_config") and info.get("backend") == "mlx"
                                   and info.get("no_mlx") != self._job().get("repo")):
             return "mps"
         return kind
@@ -964,6 +985,7 @@ class Pool:
         stages = self._best_stages(alive) if alive and self.job else None
         self.epoch += 1
         self.pending = False
+        self._forced = None
         if lost or self.plan is None:
             self.restore = self.complete_step()
         else:
@@ -1123,19 +1145,24 @@ class Pool:
                 raise PoolError("full fine-tuning needs a model in 16/32-bit; a 4-bit model can only be trained with LoRA")
             if run_id is not None and not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", run_id) or run_id in (".", ".."):
                 raise PoolError(f"run name {run_id!r}: use up to 64 letters, digits, '.', '_' or '-'")
+            earlier = {r["id"] for r in self.runs}
+            if run_id in earlier:
+                wanted = run_id
+                run_id = next(name for name in (f"{wanted[:58]}-{k}" for k in range(2, len(earlier) + 3)) if name not in earlier)
+                self.event(f"this pool already had a run named {wanted}, so this one is {run_id}")
             self.job = dict(job)
             self.run_id = run_id or time.strftime("run-%Y%m%d-%H%M%S-") + secrets.token_hex(2)
             os.makedirs(self.ckpt_dir, exist_ok=True)
             self.step, self.restore, self.protect = 0, -1, None
             self.ckpt = {}
-            for name in os.listdir(self.ckpt_dir):
-                if name.endswith((".npz", ".weights", ".part")):
-                    try:
-                        os.remove(os.path.join(self.ckpt_dir, name))
-                    except OSError:
-                        pass
             self._set_oplog([])
             shutil.rmtree(os.path.join(self.ckpt_dir, "replay"), ignore_errors=True)
+            for name in os.listdir(self.ckpt_dir):
+                try:
+                    os.remove(os.path.join(self.ckpt_dir, name))
+                except OSError:
+                    pass
+            self._forced = None
             self.oplog_after = -1
             self._good_steps = 0
             self._scales = {}
@@ -1352,7 +1379,7 @@ class Pool:
                 replay = [{**op, "grads": False} for op in self.oplog if op["step"] > self.restore]
             try:
                 for op in replay:
-                    seq = self._next_seq()
+                    seq = self._next_seq(epoch)
                     self._run_op(op, epoch, seq, stages)
                     if op["type"] == "commit":
                         with self.cond:
@@ -1367,8 +1394,12 @@ class Pool:
             except (Interrupted, Unreachable) as e:
                 self._handle(e, epoch)
 
-    def _next_seq(self) -> int:
+    def _next_seq(self, epoch: int) -> int:
+        """The next operation's number. The devices of a plan wait for the number it starts at, so none may be taken for a plan
+        that is over."""
         with self.cond:
+            if self.epoch != epoch:
+                raise Interrupted()
             seq = self.seq
             self.seq += 1
             return seq
@@ -1392,14 +1423,15 @@ class Pool:
                     self._recover()
                     continue
                 with self.cond:
-                    epoch, stages = self.epoch, [dict(p) for p in self.plan]
-                seq = self._next_seq()
+                    epoch, stages = self.epoch, [dict(p) for p in self.plan or []]
+                    if self._replayed_epoch != epoch:
+                        continue
+                    done = op["type"] == "commit" and self.step > op.get("step", self.step)
+                    if op["type"] in ("commit", "fb") and not done:
+                        op["step"] = self.step
+                    seq = self._next_seq(epoch) if not done else self.seq
                 try:
-                    if op["type"] == "commit":
-                        op["step"] = self.step
-                    elif op["type"] == "fb":
-                        op["step"] = self.step
-                    result = self._run_op(op, epoch, seq, stages)
+                    result = {"reports": {}, "outputs": None, "grads": None, "last": None} if done else self._run_op(op, epoch, seq, stages)
                 except (Interrupted, Unreachable) as e:
                     self._handle(e, epoch)
                     continue
@@ -1431,7 +1463,7 @@ class Pool:
             have_rows, have_seq = job.get("piece_rows") or job.get("micro_batch_size") or 1, job.get("seq", 512)
             if pieces and int(pieces) != job.get("pieces"):
                 job["pieces"] = max(1, int(pieces))
-            flight = min(job["micro"], job.get("pieces") or job["micro"])
+            flight = job.get("pieces") or job["micro"]
             if rows <= have_rows and seq <= have_seq and flight <= job.get("flight", job["micro"]):
                 return {}
             rows, seq = max(int(rows), have_rows), max(int(seq), have_seq)
@@ -1531,11 +1563,13 @@ class Pool:
         op = {"type": "commit", "lr": lr, "clip": clip, "skip": skip}
         if overflow:
             op["lower_scale"] = self.job["loss_scale"]
-        if self._oplog_gb() > OPLOG_LIMIT_GB:
+        if self._oplog_gb() > OPLOG_LIMIT_GB and (self._forced is None or self.complete_step() >= self._forced):
             op["checkpoint"] = True
         if weight_decay is not None:
             op["weight_decay"] = float(weight_decay)
         self.execute(op)
+        if op.get("checkpoint"):
+            self._forced = op["step"]
         self._good_steps = good
         with self.cond:
             self._grad_sq = 0.0
@@ -1657,10 +1691,11 @@ class Pool:
         token = handler.headers.get("X-Token")
         if token and hmac.compare_digest(token.encode("utf-8", "surrogateescape"), self.token.encode()):
             return None
-        if token in self.device_tokens:
-            if "w" in query and query["w"] != self.device_tokens[token]:
+        owner = self.device_tokens.get(token)
+        if owner is not None:
+            if "w" in query and query["w"] != owner:
                 return 403, {"error": "this device token belongs to another device"}
-            if path != "/join" and self.device_tokens[token] not in self.workers:
+            if path != "/join" and owner not in self.workers:
                 return 409, {"error": "rejoin"}
             return None
         if path == "/request":
@@ -1697,5 +1732,4 @@ class Pool:
         if self.tunnel:
             self.tunnel.close()
         self.server.close()
-        if self._own_ckpt:
-            shutil.rmtree(self.ckpt_dir, ignore_errors=True)
+        shutil.rmtree(self.ckpt_dir, ignore_errors=True)

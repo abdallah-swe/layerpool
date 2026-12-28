@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
 from collections import OrderedDict
 
@@ -23,6 +24,11 @@ RANGE_CACHE = os.path.join(os.path.expanduser("~"), ".cache", "layerpool", "rang
 BETAS = (0.9, 0.999)
 SCALE_GROWTH_STEPS = 200
 EPS = 1e-8
+
+
+BUILDING = threading.RLock()
+"""Held while a model is built: transformers and accelerate change PyTorch's defaults for the whole process meanwhile, and a pool in
+this process builds its layers in one thread while the training code builds the rest in another."""
 
 
 def auto_class(name: str):
@@ -80,7 +86,7 @@ def skeleton(config, auto: str):
         cls._model_mapping[type(config)]
     except Exception:
         pass
-    with torch.device("meta"):
+    with BUILDING, torch.device("meta"):
         return cls.from_config(copy.deepcopy(config))
 
 
@@ -303,6 +309,33 @@ def _no_quant(config):
     return type(config).from_dict(data)
 
 
+OUTSIDE_BLOCKS = {"num_labels", "id2label", "label2id", "problem_type", "use_cache", "output_hidden_states", "output_attentions", "return_dict",
+                  "pad_token_id", "bos_token_id", "eos_token_id", "vocab_size", "tie_word_embeddings", "classifier_dropout", "architectures",
+                  "name_or_path", "_name_or_path"}
+
+
+def block_overrides(job: dict) -> dict:
+    """The run's config settings that can change what the blocks compute, which the devices must apply too."""
+    return job.get("block_config") or {}
+
+
+def changed_for_blocks(config, overrides: dict | None, lay: dict) -> dict:
+    """Which of these settings differ from the model's own and can change what its blocks compute. The split is worked out from the
+    model as published, so settings that change how many blocks there are, or list something for each of them, are refused."""
+    out = {}
+    for key, value in (overrides or {}).items():
+        if key in OUTSIDE_BLOCKS or getattr(config, key, None) == value:
+            continue
+        if key in STACK_COUNT_ATTRS or key == lay["attr"] or (isinstance(value, (list, tuple)) and len(value) == lay["n"]):
+            raise ValueError(f"config: {key} changes the model's blocks themselves, which a run cannot do; save a model folder with that "
+                             "setting and pass the folder as the model")
+        try:
+            out[key] = json.loads(json.dumps(value))
+        except TypeError:
+            raise ValueError(f"config: {key} must be plain data (numbers, text, lists), not {type(value).__name__}") from None
+    return out
+
+
 def _overridden(config, overrides: dict | None):
     """A copy of the config with the run's settings (such as num_labels) applied."""
     config = copy.deepcopy(config)
@@ -341,12 +374,13 @@ def _load(auto: str, path: str, dtype, device, quantized: bool, overrides: dict 
     kwargs = {**(overrides or {}), "dtype": dtype, "output_loading_info": True}
     if direct:
         kwargs["device_map"] = {"": str(device)}
-    level = logging.get_verbosity()
-    logging.set_verbosity_error()
-    try:
-        model, info = auto_class(auto).from_pretrained(path, **kwargs)
-    finally:
-        logging.set_verbosity(level)
+    with BUILDING:
+        level = logging.get_verbosity()
+        logging.set_verbosity_error()
+        try:
+            model, info = auto_class(auto).from_pretrained(path, **kwargs)
+        finally:
+            logging.set_verbosity(level)
     if not direct:
         model = model.to(device)
     for p in model.parameters():
@@ -373,7 +407,8 @@ def load_blocks(repo: str, lay: dict, first: int, last: int, device, dtype, quan
     config = _overridden(stored, overrides)
     part = _shrink_vocab(with_count(config, lay["sub"], lay["attr"], first, last))
     if random_init:
-        model = auto_class(lay["auto"]).from_config(part).to(dtype)
+        with BUILDING:
+            model = auto_class(lay["auto"]).from_config(part).to(dtype)
         stack = model.get_submodule(lay["stack"])
         shapes = {f"{lay['stack']}.{first + j}.{n}": tuple(p.shape) for j, block in enumerate(stack) for n, p in block.named_parameters()}
         made = random_weights(shapes, config)
@@ -430,7 +465,7 @@ def _as_in_full_model(loaded: list, config, lay: dict, first: int, device, missi
     with empty weights (no memory) but real buffers, and each block takes the loaded weights: the tensors move over, not copies."""
     import torch
     from accelerate import init_empty_weights
-    with init_empty_weights(include_buffers=False):
+    with BUILDING, init_empty_weights(include_buffers=False):
         full = auto_class(lay["auto"]).from_config(copy.deepcopy(config))
     stack = full.get_submodule(lay["stack"])
     prefix = lay["stack"] + "."
@@ -489,7 +524,8 @@ def load_ends(repo: str, lay: dict, dtype, device="cpu", random_init: bool = Fal
     picked = _representatives(config, lay["sub"], lay["attr"])
     part = with_blocks(config, lay["sub"], lay["attr"], picked)
     if random_init:
-        model = auto_class(lay["auto"]).from_config(part).to(dtype)
+        with BUILDING:
+            model = auto_class(lay["auto"]).from_config(part).to(dtype)
         shapes = {n: tuple(p.shape) for n, p in model.named_parameters() if not n.startswith(lay["stack"] + ".")}
         made = random_weights(shapes, config)
         with torch.no_grad():
@@ -1021,12 +1057,13 @@ class BlockCore:
     def last(self) -> int:
         return self.first + len(self.layers)
 
-    def decoded(self, parts: dict):
-        """Hidden states or gradients that came over the network, on this slice's device in its precision."""
+    def decoded(self, parts: dict, grad: bool = False):
+        """Hidden states or gradients that came over the network, on this slice's device in its precision. Gradients for a float16
+        slice stay in float32: many are too small for float16 until the loss scale is on them (_scaled)."""
         import torch
         from .codec import decode_into
         shape = (parts["h"] if "h" in parts else parts.get("x", parts.get("q"))).shape
-        out = torch.empty(shape, dtype=self.dtype, device=self.device)
+        out = torch.empty(shape, dtype=torch.float32 if grad and self.dtype == torch.float16 else self.dtype, device=self.device)
         decode_into(parts, out)
         return out
 
@@ -1140,7 +1177,7 @@ class BlockCore:
                 targets = inputs + [p for p in trained if p.requires_grad]
                 got = torch.autograd.grad(outs, targets, grads, allow_unused=True)
             found = {id(t): g for t, g in zip(targets, got) if g is not None}
-            if self.loss_scale <= 1.0 or bool(torch.stack([torch.isfinite(g).all().to(self.device) for g in found.values()]).all()):
+            if self.loss_scale <= 1.0 or not found or bool(torch.stack([torch.isfinite(g).all().to(self.device) for g in found.values()]).all()):
                 break
             self.loss_scale, self.good_steps, out = self.loss_scale / 2, 0, None
             self.overflows += 1

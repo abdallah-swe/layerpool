@@ -191,20 +191,7 @@ def run_training(cfg: dict, local: bool = False):
     run = client.run(cfg["model"], name=cfg.get("name"), **run_kwargs)
     out = cfg.get("out") or f"layerpool-{run.id}"
     print(f"layerpool: run {run.id} started on {len(run.pool.devices())} device(s)", flush=True)
-    start_step = 0
-    if cfg.get("resume"):
-        named = re.search(r"step-(\d+)$", os.path.basename(os.path.normpath(cfg["resume"])))
-        if named:
-            start_step = int(named.group(1))
-        else:
-            with open(os.path.join(cfg["resume"], "layerpool_run.json"), encoding="utf-8") as f:
-                start_step = json.load(f).get("steps", 0)
-        run.load(cfg["resume"])
-        print(f"layerpool: going on from step {start_step} ({cfg['resume']})", flush=True)
-        saved = os.path.join(cfg["resume"], REFERENCE_FILE)
-        reference = np.load(saved) if os.path.exists(saved) else None
-    else:
-        reference = None
+    start_step, reference = 0, None
     state = "finished"
     t0, every = time.time(), cfg.get("save_every")
 
@@ -221,6 +208,18 @@ def run_training(cfg: dict, local: bool = False):
                 np.save(os.path.join(path, REFERENCE_FILE), run.reference)
             print(f"layerpool: checkpoint {path} (resume with --resume {path})", flush=True)
     try:
+        if cfg.get("resume"):
+            named = re.search(r"step-(\d+)$", os.path.basename(os.path.normpath(cfg["resume"])))
+            if named:
+                start_step = int(named.group(1))
+            else:
+                with open(os.path.join(cfg["resume"], "layerpool_run.json"), encoding="utf-8") as f:
+                    start_step = json.load(f).get("steps", 0)
+            run.load(cfg["resume"])
+            run.first_step = start_step
+            print(f"layerpool: going on from step {start_step} ({cfg['resume']})", flush=True)
+            saved = os.path.join(cfg["resume"], REFERENCE_FILE)
+            reference = np.load(saved) if os.path.exists(saved) else None
         run.train(rows, method=method, steps=cfg.get("steps"), epochs=cfg.get("epochs", 1.0), batch_size=batch, seq=cfg.get("seq"),
                   max_grad_norm=cfg.get("max_grad_norm", 1.0), beta=cfg.get("beta"), assistant_only=cfg.get("train_on", "assistant") == "assistant",
                   on_step=on_step, start_step=start_step, reference=reference)

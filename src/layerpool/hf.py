@@ -12,6 +12,7 @@ unchanged, and every optimizer.step() is forwarded to the devices with the learn
 torch applied."""
 
 import inspect
+import math
 import os
 import warnings
 
@@ -45,7 +46,11 @@ def _optimizer_step(run, optimizer, group):
     norm = ends.remote_norm
     current = float(ends.anchor.grad.item()) if ends.anchor.grad is not None else norm
     clip = current / norm if norm > 0 else 1.0
-    run.pool.optim_step(float(group["lr"]), None, run._loss_accum, clip=min(1.0, clip), weight_decay=group.get("weight_decay"))
+    clip = min(1.0, clip) if math.isfinite(clip) else math.nan
+    record = run.pool.optim_step(float(group["lr"]), None, run._loss_accum, clip=clip, weight_decay=group.get("weight_decay"))
+    if record.get("skipped"):
+        for p in run.model.parameters():
+            p.grad = None
     ends.remote_norm = 0.0
     run._loss_accum = None
     run._loss_parts = []

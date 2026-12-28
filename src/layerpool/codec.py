@@ -17,6 +17,8 @@ def encode(x: np.ndarray, mode: str = "int8", outliers: int = 8) -> dict[str, np
         return {"h": (x / scale).astype(np.float16), "s": scale}
     if mode != "int8":
         raise ValueError(f"unknown mode {mode}")
+    if not np.isfinite(x).all():
+        return {"x": x}
     out = {}
     rest = x
     if outliers > 0 and x.shape[-1] > outliers:

@@ -104,6 +104,7 @@ def _get_range(url: str, headers: dict, start: int, end: int) -> bytes:
         except Exception:
             if attempt == 4:
                 raise
+            time.sleep(2 ** attempt)
     raise IOError("unreachable")
 
 
@@ -153,6 +154,7 @@ def _stream_range(url: str, headers: dict, start: int, end: int, sink):
         except Exception:
             if attempt == 4:
                 raise
+            time.sleep(2 ** attempt)
 
 
 def _layout(entries: list[tuple[str, dict, int]]) -> tuple[bytes, dict]:

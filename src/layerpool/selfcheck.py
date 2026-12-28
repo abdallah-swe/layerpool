@@ -7,7 +7,7 @@ import os
 import tempfile
 
 from . import __version__
-from .blocks import BlockCore, layout, load_blocks, load_config, load_ends
+from .blocks import BUILDING, BlockCore, layout, load_blocks, load_config, load_ends
 from .codec import replace_file
 from .driver import Ends, LocalChain
 
@@ -196,7 +196,8 @@ def _check(repo: str, auto: str, log) -> set | None:
         try:
             small = type(config).from_dict(_small(config.to_dict()))
             torch.manual_seed(0)
-            whole = getattr(transformers, auto).from_config(small).float().eval()
+            with BUILDING:
+                whole = getattr(transformers, auto).from_config(small).float().eval()
             with torch.no_grad():
                 for name, p in whole.named_parameters():
                     if "norm" in name and p.is_floating_point():

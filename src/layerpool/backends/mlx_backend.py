@@ -442,13 +442,14 @@ class StageCore:
         return mx.array(array.astype(np.int32) if np.issubdtype(array.dtype, np.integer) else array)
 
     @_pinned
-    def decoded(self, parts: dict):
+    def decoded(self, parts: dict, grad: bool = False):
         """Hidden states or gradients that came over the network, as an MLX array in this stage's precision, without a float32
-        copy in this process."""
+        copy in this process. Gradients for a float16 stage stay in float32 until the loss scale is on them (backward)."""
+        dtype = mx.float32 if grad and self.dtype == mx.float16 else self.dtype
         if "h" in parts:
-            out = (mx.array(parts["h"]).astype(mx.float32) * mx.array(parts["s"])).astype(self.dtype)
+            out = (mx.array(parts["h"]).astype(mx.float32) * mx.array(parts["s"])).astype(dtype)
         else:
-            out = mx.array(decode(parts)).astype(self.dtype)
+            out = mx.array(decode(parts)).astype(dtype)
         mx.eval(out)
         return out
 
@@ -697,7 +698,8 @@ def _compare(config, raw, auto, mode, folder, torch, transformers, BlockCore, la
              unpack_args, _small) -> str | None:
     small = type(config).from_dict(_small(config.to_dict()))
     torch.manual_seed(0)
-    whole = getattr(transformers, auto).from_config(small).float().eval()
+    with torch_blocks.BUILDING:
+        whole = getattr(transformers, auto).from_config(small).float().eval()
     with torch.no_grad():
         for name, p in whole.named_parameters():
             if "norm" in name and p.is_floating_point():

@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 from . import __version__
-from .blocks import BlockCore, load_blocks, mlx_masks, unpack_args, unwrap_lora
+from .blocks import BlockCore, block_overrides, load_blocks, mlx_masks, unpack_args, unwrap_lora
 from .codec import DiskStore, decode, encode, pack, split_prefix, to_half, unpack, with_prefix
 from .net import Cancelled, HTTPError, Peer, PeerServer, Sender
 from .telemetry import sample
@@ -296,7 +296,8 @@ def describe_devices(backend: str, cpu: bool = False) -> list[dict]:
 
 
 def model_key(job: dict, first: int, last: int) -> tuple:
-    return (job["repo"], job.get("mlx_repo"), job.get("auto"), job["kind"], job.get("mode", "lora"), job.get("random_init", False), first, last)
+    return (job["repo"], job.get("mlx_repo"), job.get("auto"), job["kind"], job.get("mode", "lora"), job.get("random_init", False),
+            json.dumps(block_overrides(job), sort_keys=True, default=str), first, last)
 
 
 class Worker:
@@ -335,27 +336,37 @@ class Worker:
         self.store_lock = threading.Lock()
         self.keep_from = -1
         self.replica = None
+        self._out_of_touch = False
         self.settings: dict = {}
         self.server.routes.update({("GET", "/ckpt"): self._serve_ckpt, ("POST", "/replica"): self._take_replica})
         self.log = log or (lambda *a: print("[layerpool]", *a, flush=True))
 
-    def _ask_pool(self, path: str, patience: float | None = None) -> dict:
+    def _ask_pool(self, path: str, patience: float | None = None, body: bytes | None = None) -> dict:
         """Ask the pool, riding out short outages of the network or of a tunnel instead of leaving at once."""
         patience = patience or float(os.environ.get("LAYERPOOL_PATIENCE_S", "1800"))
         start, warned = time.time(), False
         while True:
             try:
-                out = self.coord.json(path)
+                out = self.coord.json(path) if body is None else self.coord.request(path, body)
                 if warned:
                     self.log("the pool answers again")
                 return out
             except ConnectionError:
-                if time.time() - start > patience:
+                if not self.alive or time.time() - start > patience:
                     raise
                 if not warned:
                     self.log(f"the pool does not answer; trying again for up to {patience / 60:.0f} minutes")
                     warned = True
                 time.sleep(5)
+
+    def _tell_pool(self, path: str, body: bytes):
+        """Send the pool a note as patiently as _ask_pool. A pool that restarted meanwhile does not know this device, which joins it
+        again at the next turn of run()."""
+        try:
+            self._ask_pool(path, body=body)
+        except HTTPError as e:
+            if e.code != 409:
+                raise
 
     def _open_tunnel(self):
         self.tunnel = Tunnel(self.server.port, log=self.tunnel_log)
@@ -542,6 +553,8 @@ class Worker:
         copy); PyTorch on the Mac GPU for the rest. A 4-bit run has no PyTorch way on a Mac, so then this Mac sits it out."""
         if self.backend != "mlx" or not job.get("mlx_ok"):
             return False
+        if block_overrides(job):
+            return False
         key = (job["repo"], job.get("auto"), job.get("mode", "lora"))
         verdicts = self.__dict__.setdefault("_mlx_verdicts", {})
         if key not in verdicts:
@@ -601,7 +614,7 @@ class Worker:
         for a_, b_, d in parts:
             here = torch.float32 if d == "cpu" else (half if half != torch.float32 else torch.float16) if quantized else dtype
             blocks = load_blocks(job["repo"], job["layout"], a_, b_, d, here, quantized=quantized, random_init=job.get("random_init", False),
-                                 log=self.log)
+                                 log=self.log, overrides=block_overrides(job) or None)
             cores.append(BlockCore(blocks, a_, job["rank"], job["scale"], job["lr"], **kwargs))
             cores[-1].spill = d == "cpu" and devices[0] != "cpu"
         return cores, [d for _, _, d in parts]
@@ -645,9 +658,9 @@ class Worker:
         return (200, data) if data is not None else (404, b"")
 
     def _take_replica(self, query, body):
-        if query.get("run") != self.run_id:
-            return 409, {"error": "a checkpoint copy of another run"}
         with self.store_lock:
+            if query.get("run") != self.run_id:
+                return 409, {"error": "a checkpoint copy of another run"}
             self.store[(int(query["layer"]), int(query["step"]))] = body
         return 200, b""
 
@@ -668,7 +681,7 @@ class Worker:
 
     def _fetch(self, unit: int, step: int, epoch: int, patience: float = 900.0) -> bytes:
         with self.store_lock:
-            if (unit, step) in self.store:
+            if step != -1 and (unit, step) in self.store:
                 return self.store[(unit, step)]
         deadline = time.time() + patience
         while True:
@@ -693,10 +706,10 @@ class Worker:
     def _restore(self, step: int, epoch: int, units: set, base=None):
         t = time.time()
         state, fetched = {}, 0
-        if step == -1 and not base:
+        if step == -1:
             for core in self.chain:
                 state.update(core.initial())
-        else:
+        if step != -1 or base:
             for u in sorted(units):
                 with self.store_lock:
                     local = None if step == -1 else self.store.get((u, step))
@@ -727,21 +740,27 @@ class Worker:
         return flat
 
     def _checkpoint(self, step: int, packed: dict[int, bytes], target: str, run_id: str | None = None):
-        """Send a checkpoint to the pool or to the neighbour that keeps a copy, under the run it was taken in."""
+        """Send a checkpoint to the neighbour that keeps a copy, or to the pool (also when the neighbour cannot take it), under the
+        run it was taken in. Without a copy elsewhere the pool does not hear of it, so it keeps what replaying the steps needs."""
         run_id = run_id or self.run_id
         holders = [self.wid]
         replica = None if target == "coord" else self.replica
-        try:
-            if replica is None:
-                for u, data in packed.items():
-                    self.coord.post_blob(f"/ckpt?w={self.wid}&run={run_id}&layer={u}&step={step}", data)
-            else:
+        if replica is not None:
+            try:
                 peer = Peer(replica["addrs"], replica["token"])
                 for u, data in packed.items():
                     peer.post_blob(f"/replica?run={run_id}&layer={u}&step={step}", data, retries=3)
                 holders.append(replica["w"])
-        except Exception as e:
-            self.log(f"checkpoint copy of step {step} failed: {e!r}")
+            except Exception as e:
+                self.log(f"checkpoint copy of step {step} to {replica['w']} failed, sending it to the pool: {e!r}")
+                replica = None
+        if replica is None:
+            try:
+                for u, data in packed.items():
+                    self.coord.post_blob(f"/ckpt?w={self.wid}&run={run_id}&layer={u}&step={step}", data)
+            except Exception as e:
+                self.log(f"checkpoint copy of step {step} failed: {e!r}")
+                return
         try:
             self.coord.request(f"/have?w={self.wid}&run={run_id}", json.dumps({"step": step, "layers": list(packed), "holders": holders}).encode())
         except Exception as e:
@@ -772,6 +791,7 @@ class Worker:
                         raise
                     self.log("the pool restarted; joining it again")
                     self._release()
+                    self.run_id = None
                     self.join()
                     continue
                 if a.get("left_out") and a["left_out"] != told:
@@ -797,6 +817,7 @@ class Worker:
                     if a["run"] != self.run_id:
                         with self.store_lock:
                             self.store.clear()
+                            self.run_id = None
                         self.keep_from = -1
                         self.state_step = None
                         if self.chain is not None and self.key == model_key(job, first, last) and job.get("mode", "lora") == "lora":
@@ -817,12 +838,16 @@ class Worker:
                     self._serve(a)
                 except Abort:
                     self._zero_grad()
+                    if self._out_of_touch:
+                        self._tell_pool(f"/fail?w={self.wid}&epoch={a['epoch']}&resync=1", b"")
                 except Exception as e:
                     self._zero_grad()
                     try:
-                        now = self.coord.json(f"/epoch?w={self.wid}")
-                    except Exception:
-                        raise e
+                        now = self._ask_pool(f"/epoch?w={self.wid}")
+                    except HTTPError as gone:
+                        if gone.code != 409:
+                            raise e
+                        continue
                     if now["epoch"] != a["epoch"] or now["finished"]:
                         self.log(f"plan {a['epoch']} ended while working ({e!r})")
                         continue
@@ -841,7 +866,7 @@ class Worker:
                         self.log(f"MLX failed on this model ({e!r}); this Mac goes on with PyTorch")
                         self._release()
                         extra = "&switched=1"
-                    self.coord.request(f"/fail?w={self.wid}{blame}{extra}", repr(e).encode())
+                    self._tell_pool(f"/fail?w={self.wid}&epoch={a['epoch']}{blame}{extra}", repr(e).encode())
                     self._failures = getattr(self, "_failures", 0) + 1
                     time.sleep(min(30, 3 * self._failures))
         finally:
@@ -858,6 +883,7 @@ class Worker:
         job, epoch = a["job"], a["epoch"]
         self._neighbours = {side: a[side]["w"] for side in ("prev", "next") if a.get(side)}
         stop = threading.Event()
+        self._out_of_touch = False
         streams = job.get("streams", 3)
         senders = {side: Sender(Peer(a[side]["addrs"], a[side]["token"]), streams, cancel=stop.is_set) for side in ("prev", "next") if a.get(side)}
 
@@ -875,6 +901,7 @@ class Worker:
                     misses += 1
                     if misses >= 30:
                         self.log("the pool has not answered for 30 s")
+                        self._out_of_touch = True
                         stop.set()
         threading.Thread(target=watch, daemon=True).start()
         inbox = self.server.inbox
@@ -902,6 +929,7 @@ class Worker:
                 sender.close()
 
     def _commit(self, op: dict, job: dict) -> dict:
+        self.state_step = None
         for core in self.chain:
             if op.get("weight_decay") is not None:
                 core.set_weight_decay(op["weight_decay"])
@@ -913,14 +941,17 @@ class Worker:
         if (step + 1) % job.get("ckpt_every", 4) == 0 or op.get("checkpoint"):
             packed = self._pack(self._snapshot())
             self._keep(step, packed)
-            self._upload_later(step, packed)
+            self._upload_later(step, packed, bool(op.get("checkpoint")))
         return {"step": step}
 
-    def _upload_later(self, step: int, packed: dict):
+    def _upload_later(self, step: int, packed: dict, asked: bool = False):
         """Copies of checkpoints go out one at a time; while one uploads, a newer one replaces the one waiting, so a slow uplink
-        sends fewer checkpoints instead of piling them up in memory."""
+        sends fewer checkpoints instead of piling them up in memory. One the pool asked every device for is not replaced: devices
+        that skip different steps would never have one in common, and the pool could never shorten its replay log."""
         with self.store_lock:
-            self._next_upload = (self.run_id, step, packed)
+            waiting = getattr(self, "_next_upload", None)
+            if waiting is None or asked or not waiting[3] or waiting[0] != self.run_id:
+                self._next_upload = (self.run_id, step, packed, asked)
             if getattr(self, "_uploading", False):
                 return
             self._uploading = True
@@ -998,10 +1029,21 @@ class Worker:
         def push(side, key, data):
             blame(side, lambda: senders[side].put(key, data))
 
+        def halted():
+            return stop.is_set() or bool(errors) or any(sender.errors for sender in senders.values())
+
+        def give_up():
+            """Why waiting ended: a neighbour that could not be sent its data will never answer, so say which one it is."""
+            for side, sender in senders.items():
+                for e in sender.errors[:1]:
+                    if not stop.is_set() and not isinstance(e, Cancelled):
+                        raise NeighbourDown(a_side(side), e) if isinstance(e, ConnectionError) else e
+            raise Abort()
+
         def recv(kind, m):
-            data = timed("wait", inbox.get, (kind, str(epoch), str(seq), str(m)), cancel=lambda: stop.is_set() or bool(errors))
+            data = timed("wait", inbox.get, (kind, str(epoch), str(seq), str(m)), cancel=halted)
             if data is None:
-                raise Abort()
+                give_up()
             return unpack(data)
 
         def recv_any(kind, pending):
@@ -1012,8 +1054,8 @@ class Worker:
                         data = inbox.get((kind, str(epoch), str(seq), str(m)), timeout=0.05)
                         if data is not None:
                             return m, unpack(data)[1]
-                    if stop.is_set() or errors:
-                        raise Abort()
+                    if halted():
+                        give_up()
             finally:
                 with lock:
                     clock["wait"] += time.time() - t0
@@ -1022,8 +1064,8 @@ class Worker:
             t0 = time.time()
             try:
                 while True:
-                    if stop.is_set() or errors:
-                        raise Abort()
+                    if halted():
+                        give_up()
                     try:
                         return q.get(timeout=0.2)
                     except queue.Empty:
@@ -1109,7 +1151,7 @@ class Worker:
             while pending:
                 if tail:
                     m, arrays = recv_any("cg" if last_stage else "b", pending)
-                    g = core.decoded(split_prefix(arrays, "g_"))
+                    g = core.decoded(split_prefix(arrays, "g_"), grad=True)
                     sides = {int(k[1:].split("_", 1)[0]): None for k in arrays if k.startswith("s")}
                     upstream = {k: decode(split_prefix(arrays, f"s{k}_")) for k in sides}
                     carry_grads = carried_from(arrays, "q", core)

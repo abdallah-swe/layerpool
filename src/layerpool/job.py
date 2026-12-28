@@ -1,6 +1,7 @@
 import glob
 import json
 import os
+import re
 import struct
 
 
@@ -200,33 +201,82 @@ def _render(tokenizer, messages: list[dict], prompt: bool = False) -> str:
     return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=prompt)
 
 
+def _written(message: dict) -> list[str]:
+    """The forms a message's text can take in the rendered chat: as given, stripped, or without the reasoning that templates cut
+    from earlier replies."""
+    content = message.get("content")
+    if isinstance(content, list):
+        content = "".join(p.get("text") or "" for p in content if isinstance(p, dict))
+    if not isinstance(content, str):
+        return []
+    forms = [content, content.strip(), content.split("</think>")[-1].strip()]
+    return [f for f in dict.fromkeys(forms) if f]
+
+
+def _first(text: str, forms: list[str], start: int) -> tuple[int, int] | None:
+    """Where the first of these forms to appear after start begins and ends (the longest one, if several begin there)."""
+    hits = [(at, -len(form)) for form in forms if (at := text.find(form, start)) >= 0]
+    return (min(hits)[0], min(hits)[0] - min(hits)[1]) if hits else None
+
+
+def _find_reply(tokenizer, messages: list[dict], i: int, full: str, cursor: int) -> tuple[int, int]:
+    """Where reply i stands in the rendered chat: after the next assistant header, so the same words in a user's message are not
+    taken for it, up to and with what the template ends a turn with."""
+    asked, bare, upto = _render(tokenizer, messages[:i], prompt=True), _render(tokenizer, messages[:i]), _render(tokenizer, messages[:i + 1])
+    head = asked[len(os.path.commonprefix([asked, bare])):].strip().split("\n")[0]
+
+    def after_header(text: str, start: int) -> int:
+        at = text.find(head, start) if head else -1
+        start = at + len(head) if at >= 0 else start
+        return start + re.match(r"(\s*<think>\s*</think>)?\s*", text[start:]).end()
+    begin, own = after_header(full, cursor), after_header(upto, len(os.path.commonprefix([bare, upto])))
+    forms = _written(messages[i])
+    here, alone = _first(full, forms, begin), _first(upto, forms, own)
+    eos = getattr(tokenizer, "eos_token", None) or ""
+    if here is None:
+        bodies = [] if forms else [upto[own:].strip(), upto[own:].split("</think>")[-1].strip()]
+        for body in bodies:
+            at = full.find(body, begin) if body else -1
+            if at >= 0 and not full[begin:at].strip():
+                return at, at + len(body)
+        end = full.find(eos, begin) if eos and not forms else -1
+        if end < 0:
+            raise ValueError("could not locate an assistant reply in the chat template output")
+        return begin, end + len(eos)
+    for ending in (upto[alone[1]:].rstrip() if alone else "", eos):
+        if ending and full.startswith(ending, here[1]):
+            return here[0], here[1] + len(ending)
+    return here
+
+
 def assistant_spans(tokenizer, messages: list[dict]) -> tuple[str, list[tuple[int, int]]]:
     full = _render(tokenizer, messages)
     spans, cursor = [], 0
     for i, message in enumerate(messages):
         if message["role"] != "assistant":
+            cursor = (_first(full, _written(message), cursor) or (0, cursor))[1]
             continue
         before, upto = _render(tokenizer, messages[:i], prompt=True), _render(tokenizer, messages[:i + 1])
         if upto.startswith(before) and full.startswith(upto):
             spans.append((len(before), len(upto)))
             cursor = len(upto)
         else:
-            at = full.find(message["content"], cursor)
-            if at < 0:
-                raise ValueError("could not locate an assistant reply in the chat template output")
-            spans.append((at, at + len(message["content"])))
-            cursor = at + len(message["content"])
+            spans.append(_find_reply(tokenizer, messages, i, full, cursor))
+            cursor = spans[-1][1]
     return full, spans
 
 
-def encode_row(tokenizer, row, assistant_only: bool = True) -> tuple[list[int], list[int]]:
+def encode_row(tokenizer, row, assistant_only: bool = True, last_only: bool = False) -> tuple[list[int], list[int]]:
+    """A row's tokens and labels: every reply is learned, only the last one (last_only, for a preference pair, whose earlier turns
+    are its prompt), or every token (assistant_only=False)."""
     eos = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0
     if isinstance(row, str):
         ids = list(tokenizer(row)["input_ids"])
         if not ids or ids[-1] != eos:
             ids.append(eos)
         return ids, list(ids)
-    text, spans = assistant_spans(tokenizer, row)
+    text, spans = assistant_spans(tokenizer, row) if assistant_only else (_render(tokenizer, row), [])
+    spans = spans[-1:] if last_only else spans
     enc = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
     ids = list(enc["input_ids"])
     if not assistant_only:

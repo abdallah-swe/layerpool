@@ -295,6 +295,22 @@ def split_args(per_block: dict, rows: int, cuts: list[tuple[int, int]]):
     return out, origins
 
 
+def _unclear_batch(per_block: dict, rows: int) -> bool:
+    """Whether a block argument's first two sizes both equal the rows of a small batch, as M-RoPE's (3, rows, tokens) tables with
+    3 rows: which one is the batch cannot be told, so such a batch travels whole."""
+    import torch
+
+    def unclear(v):
+        if torch.is_tensor(v):
+            return v.dim() > 2 and v.shape[0] == v.shape[1] == rows
+        if isinstance(v, dict):
+            v = v.values()
+        elif not isinstance(v, (tuple, list)):
+            return False
+        return any(unclear(x) for x in v)
+    return 1 < rows <= 4 and any(unclear(a) or unclear(kw) for a, kw in per_block.values())
+
+
 class PoolChain:
     """The devices of a pool: every batch is cut into micro-batches that are all in flight at once."""
 
@@ -337,7 +353,7 @@ class PoolChain:
     def _messages(self, box, hidden, micro_rows=None):
         rows = hidden.shape[0]
         cuts = _split_points(rows, self.job.get("micro", 8), micro_rows or self.job.get("micro_batch_size"))
-        if hidden.dim() > 2 and hidden.shape[1] == rows:
+        if hidden.dim() > 2 and hidden.shape[1] == rows or _unclear_batch(box.per_block, rows):
             cuts = [(0, rows)]
         trees, origins = split_args(box.per_block, rows, cuts)
         messages, sides = [], []
@@ -401,7 +417,8 @@ class PoolChain:
             result = state["result"].get()
             if isinstance(result, BaseException):
                 raise result
-        norm = float(np.sqrt(max(0.0, result.get("grad_sq", 0.0))))
+        squares = float(result.get("grad_sq") or 0.0)
+        norm = math.sqrt(max(0.0, squares)) if math.isfinite(squares) else math.inf
         g_hidden = None
         side_grads = [None] * len(box.sides)
         if result.get("grads"):
